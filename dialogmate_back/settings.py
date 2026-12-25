@@ -10,13 +10,13 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.getenv("SECRET_KEY", "unsafe-dev-key-change-me")
 DEBUG = os.getenv("DEBUG", "False").lower() in ("1", "true", "yes")
 
-raw_hosts = os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1")
+raw_hosts = os.getenv("ALLOWED_HOSTS", "localhost,.localhost,127.0.0.1")
 ALLOWED_HOSTS = [host.strip() for host in raw_hosts.split(",") if host.strip()]
 
 PUBLIC_SCHEMA_NAME = "public"
 
 SHARED_APPS = [
-    "django.contrib.admin",
+    "tenancy.apps.PlatformAdminConfig",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
@@ -54,6 +54,7 @@ DATABASE_ROUTERS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "tenancy.middleware.TenantSubdomainMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -149,3 +150,25 @@ OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "60")
 OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
 OTP_MAX_RESENDS = int(os.getenv("OTP_MAX_RESENDS", "3"))
 OTP_DEFAULT_COUNTRY_CODE = os.getenv("OTP_DEFAULT_COUNTRY_CODE", "+49")
+
+raw_tenant_base_domains = os.getenv("TENANT_BASE_DOMAINS", "localhost")
+TENANT_BASE_DOMAINS = [
+    domain.strip().lower().lstrip(".").rstrip(".")
+    for domain in raw_tenant_base_domains.split(",")
+    if domain.strip()
+]
+
+raw_reserved_subdomains = os.getenv(
+    "TENANT_RESERVED_SUBDOMAINS",
+    "www,api,admin,platform",
+)
+TENANT_RESERVED_SUBDOMAINS = {
+    sub.strip().lower()
+    for sub in raw_reserved_subdomains.split(",")
+    if sub.strip()
+}
+
+TENANT_ROOT_URLCONF = "dialogmate_back.tenant_urls"
+# Host-only cookies prevent session leakage across tenant subdomains.
+SESSION_COOKIE_DOMAIN = None
+CSRF_COOKIE_DOMAIN = None

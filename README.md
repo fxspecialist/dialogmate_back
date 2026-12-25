@@ -91,5 +91,11 @@ python manage.py test tenancy channels catalog bot_engine
 
 python manage.py send_booking_reminders --schema tenant_demo --lookahead-hours 24
 
+python manage.py makemigrations tenancy
+python manage.py migrate
 
 python manage.py tenant_command createsuperuser --schema=dmo
+
+در پنل مرکزی http://localhost:8000/admin/ با حساب superuser وارد شوید و برای tenant_demo یک رکورد TenantMembership به کاربر دلخواه اختصاص دهید.
+سپس با مرورگر به [http://demo.localhost:8000/admin/](http://demo.localhost:8000/admin/) بروید و پنل اختصاصی شرکت را بررسی کنید.
+
