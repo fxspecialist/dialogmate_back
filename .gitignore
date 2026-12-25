@@ -229,3 +229,10 @@ __marimo__/
 staticfiles/
 media/
 temp
+build_release/
+client_request_*
+*.key
+tenant_backups
+test_*.py
+frontend/node_modules
+~$*.xlsx

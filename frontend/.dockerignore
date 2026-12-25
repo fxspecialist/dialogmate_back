@@ -1,0 +1,4 @@
+# File: frontend/.dockerignore
+node_modules
+dist
+.vite

@@ -99,3 +99,42 @@ python manage.py tenant_command createsuperuser --schema=dmo
 در پنل مرکزی http://localhost:8000/admin/ با حساب superuser وارد شوید و برای tenant_demo یک رکورد TenantMembership به کاربر دلخواه اختصاص دهید.
 سپس با مرورگر به [http://demo.localhost:8000/admin/](http://demo.localhost:8000/admin/) بروید و پنل اختصاصی شرکت را بررسی کنید.
 
+
+
+cd frontend
+npm install
+npm run check
+npm run build
+
+npm run dev
+
+اعتبارسنجی فایل Compose و بالا آوردن سرویس‌ها:
+docker version
+docker compose config -q
+docker compose up --build -d
+docker compose ps
+
+ایجاد کاربر superuser و ساخت/پرکردن داده‌های نمونه برای شرکت demo داخل دیتابیس Docker:
+docker compose exec web python manage.py createsuperuser
+docker compose exec web python manage.py provision_tenant --slug demo --name "Demo Company" --blueprint real_estate_de_v1
+docker compose exec web python manage.py seed_demo_offerings --slug demo
+
+تست در مرورگر:
+پنل مرکزی پلتفرم: http://localhost/admin/ (از اینجا می‌توانید یک TenantMembership برای demo ثبت کنید)
+سلامت ساب‌دامین شرکت: [http://demo.localhost/health/](http://demo.localhost/health/)
+داشبورد مدیریتی Svelte 5 (سرو شده از Nginx): [http://demo.localhost/](http://demo.localhost/)
+بررسی لاگ Worker و Scheduler:
+docker compose logs -f worker scheduler
+
+نظیمات لازم هنگام انتقال به سرور Production (پشت Cloudflare)
+هنگام استقرار روی سرور Linux، فقط این مقادیر را در .env سرور تغییر دهید و سپس docker compose up --build -d را اجرا کنید:
+DEBUG=False
+ALLOWED_HOSTS=yourdomain.de,.yourdomain.de
+TENANT_BASE_DOMAINS=yourdomain.de
+APP_DOMAIN=yourdomain.de
+USE_HTTPS=True
+CSRF_TRUSTED_ORIGINS=https://yourdomain.de,https://*.yourdomain.de
+
+پس از هر آپدیت کد که مایگریشن جدید برای اپ‌های Tenant دارد:
+docker compose exec web python manage.py migrate_tenants
+

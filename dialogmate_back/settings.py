@@ -172,3 +172,19 @@ TENANT_ROOT_URLCONF = "dialogmate_back.tenant_urls"
 # Host-only cookies prevent session leakage across tenant subdomains.
 SESSION_COOKIE_DOMAIN = None
 CSRF_COOKIE_DOMAIN = None
+
+USE_HTTPS = os.getenv("USE_HTTPS", "False").lower() in ("1", "true", "yes")
+USE_X_FORWARDED_HOST = True
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+raw_csrf_origins = os.getenv("CSRF_TRUSTED_ORIGINS", "")
+CSRF_TRUSTED_ORIGINS = [
+    origin.strip() for origin in raw_csrf_origins.split(",") if origin.strip()
+]
+
+SESSION_COOKIE_SECURE = USE_HTTPS
+CSRF_COOKIE_SECURE = USE_HTTPS
+SECURE_SSL_REDIRECT = (
+    USE_HTTPS
+    and os.getenv("SECURE_SSL_REDIRECT", "False").lower() in ("1", "true", "yes")
+)
