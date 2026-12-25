@@ -1,0 +1,6 @@
+# File: requirements.txt
+Django>=5.1,<5.2
+psycopg[binary]>=3.2,<3.3
+python-dotenv>=1.0,<2.0
+cryptography>=43.0,<45.0
+httpx>=0.27,<0.29

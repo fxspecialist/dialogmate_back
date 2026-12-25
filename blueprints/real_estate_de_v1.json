@@ -1,0 +1,409 @@
+{
+  "blueprint_id": "real_estate_de_v1",
+  "capabilities": [
+    "catalog_search",
+    "lead_capture",
+    "favorites"
+  ],
+  "lexicon": {
+    "item_singular": "ملک",
+    "item_plural": "املاک",
+    "more_items_btn": "املاک بیشتر",
+    "primary_cta_btn": "درخواست مشاوره",
+    "empty_results": "ملکی با این فیلترها پیدا نشد.",
+    "list_button_label": "مشاهده گزینه‌ها",
+    "search_list_button_label": "املاک و فیلترها",
+    "results_section_title": "املاک پیشنهادی",
+    "controls_section_title": "مدیریت جستجو"
+  },
+  "attribute_indexes": [
+    {
+      "key": "rooms",
+      "cast": "numeric"
+    },
+    {
+      "key": "area_sqm",
+      "cast": "numeric"
+    }
+  ],
+  "menu_nodes": [
+    {
+      "code": "root",
+      "parent_code": null,
+      "title": "منوی اصلی",
+      "body": "خوش آمدید. لطفاً یکی از گزینه‌های زیر را انتخاب کنید:",
+      "node_type": "menu",
+      "category_slug": "",
+      "required_capability": "",
+      "sort_order": 0,
+      "is_active": true,
+      "config": {
+        "list_button_label": "مشاهده منوی اصلی"
+      }
+    },
+    {
+      "code": "invest_apt",
+      "parent_code": "root",
+      "title": "خرید جهت سرمایه‌گذاری",
+      "body": "بخش خرید آپارتمان و خانه برای سرمایه‌گذاری در آلمان:",
+      "node_type": "menu",
+      "category_slug": "re_invest_apt",
+      "required_capability": "catalog_search",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "خرید آپارتمان و خانه برای سرمایه‌گذاری"
+      }
+    },
+    {
+      "code": "invest_apt_help",
+      "parent_code": "invest_apt",
+      "title": "راهنما",
+      "body": "در این بخش می‌توانید املاک مناسب سرمایه‌گذاری را بر اساس شهر، حداکثر بودجه و حداقل تعداد اتاق جستجو کنید و موارد منتخب را ذخیره نمایید.",
+      "node_type": "help",
+      "category_slug": "re_invest_apt",
+      "required_capability": "",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "search_node_code": "invest_apt_search",
+        "list_description": "راهنمای جستجو و انتخاب ملک"
+      }
+    },
+    {
+      "code": "invest_apt_search",
+      "parent_code": "invest_apt",
+      "title": "جستجوی املاک",
+      "body": "نتایج املاک سرمایه‌گذاری:",
+      "node_type": "catalog",
+      "category_slug": "re_invest_apt",
+      "required_capability": "catalog_search",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "list_description": "مشاهده و فیلتر املاک موجود",
+        "preset_filters": {},
+        "card_template": "{rooms} خواب • {area_sqm} متر • {city} • {price}",
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          },
+          {
+            "key": "max_price",
+            "label": "حداکثر مبلغ",
+            "target": "col.base_price",
+            "op": "lte",
+            "input_type": "number",
+            "unit": "EUR"
+          },
+          {
+            "key": "min_rooms",
+            "label": "حداقل اتاق",
+            "target": "attr.rooms",
+            "op": "gte",
+            "input_type": "number"
+          }
+        ]
+      }
+    },
+    {
+      "code": "invest_apt_favs",
+      "parent_code": "invest_apt",
+      "title": "مشاهده علاقه‌مندی‌ها",
+      "body": "املاک ذخیره‌شده شما:",
+      "node_type": "favorites",
+      "category_slug": "",
+      "required_capability": "favorites",
+      "sort_order": 30,
+      "is_active": true,
+      "config": {
+        "list_description": "لیست املاک نشان‌شده شما"
+      }
+    },
+    {
+      "code": "invest_multi",
+      "parent_code": "root",
+      "title": "خرید خانه چندواحدی",
+      "body": "بخش خرید ساختمان‌های چندواحدی برای سرمایه‌گذاری:",
+      "node_type": "menu",
+      "category_slug": "re_invest_multi",
+      "required_capability": "catalog_search",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "ساختمان چندواحدی مناسب سرمایه‌گذاری"
+      }
+    },
+    {
+      "code": "invest_multi_help",
+      "parent_code": "invest_multi",
+      "title": "راهنما",
+      "body": "در این بخش ساختمان‌های چندواحدی (Mehrfamilienhaus) با جزئیات کامل برای سرمایه‌گذاری نمایش داده می‌شوند.",
+      "node_type": "help",
+      "category_slug": "re_invest_multi",
+      "required_capability": "",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "search_node_code": "invest_multi_search",
+        "list_description": "راهنمای بخش چندواحدی"
+      }
+    },
+    {
+      "code": "invest_multi_search",
+      "parent_code": "invest_multi",
+      "title": "جستجوی املاک",
+      "body": "نتایج املاک چندواحدی:",
+      "node_type": "catalog",
+      "category_slug": "re_invest_multi",
+      "required_capability": "catalog_search",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "list_description": "مشاهده و فیلتر ساختمان‌های چندواحدی",
+        "preset_filters": {},
+        "card_template": "{rooms} اتاق • {area_sqm} متر • {city} • {price}",
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          },
+          {
+            "key": "max_price",
+            "label": "حداکثر مبلغ",
+            "target": "col.base_price",
+            "op": "lte",
+            "input_type": "number",
+            "unit": "EUR"
+          },
+          {
+            "key": "min_rooms",
+            "label": "حداقل اتاق",
+            "target": "attr.rooms",
+            "op": "gte",
+            "input_type": "number"
+          }
+        ]
+      }
+    },
+    {
+      "code": "invest_multi_favs",
+      "parent_code": "invest_multi",
+      "title": "مشاهده علاقه‌مندی‌ها",
+      "body": "املاک ذخیره‌شده شما:",
+      "node_type": "favorites",
+      "category_slug": "",
+      "required_capability": "favorites",
+      "sort_order": 30,
+      "is_active": true,
+      "config": {
+        "list_description": "لیست املاک نشان‌شده شما"
+      }
+    },
+    {
+      "code": "residence_buy",
+      "parent_code": "root",
+      "title": "خرید برای اقامت",
+      "body": "بخش خرید آپارتمان و خانه برای سکونت:",
+      "node_type": "menu",
+      "category_slug": "re_residence_buy",
+      "required_capability": "catalog_search",
+      "sort_order": 30,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "خرید آپارتمان یا خانه برای سکونت"
+      }
+    },
+    {
+      "code": "residence_buy_help",
+      "parent_code": "residence_buy",
+      "title": "راهنما",
+      "body": "در این بخش می‌توانید املاک مسکونی مناسب اقامت را فیلتر و مقایسه کنید.",
+      "node_type": "help",
+      "category_slug": "re_residence_buy",
+      "required_capability": "",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "search_node_code": "residence_buy_search",
+        "list_description": "راهنمای خرید برای اقامت"
+      }
+    },
+    {
+      "code": "residence_buy_search",
+      "parent_code": "residence_buy",
+      "title": "جستجوی املاک",
+      "body": "نتایج املاک برای اقامت:",
+      "node_type": "catalog",
+      "category_slug": "re_residence_buy",
+      "required_capability": "catalog_search",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "list_description": "مشاهده و فیلتر املاک مسکونی",
+        "preset_filters": {},
+        "card_template": "{rooms} خواب • {area_sqm} متر • {city} • {price}",
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          },
+          {
+            "key": "max_price",
+            "label": "حداکثر مبلغ",
+            "target": "col.base_price",
+            "op": "lte",
+            "input_type": "number",
+            "unit": "EUR"
+          },
+          {
+            "key": "min_rooms",
+            "label": "حداقل اتاق",
+            "target": "attr.rooms",
+            "op": "gte",
+            "input_type": "number"
+          }
+        ]
+      }
+    },
+    {
+      "code": "residence_buy_favs",
+      "parent_code": "residence_buy",
+      "title": "مشاهده علاقه‌مندی‌ها",
+      "body": "املاک ذخیره‌شده شما:",
+      "node_type": "favorites",
+      "category_slug": "",
+      "required_capability": "favorites",
+      "sort_order": 30,
+      "is_active": true,
+      "config": {
+        "list_description": "لیست املاک نشان‌شده شما"
+      }
+    },
+    {
+      "code": "rent_home",
+      "parent_code": "root",
+      "title": "اجاره خانه و آپارتمان",
+      "body": "بخش اجاره خانه و آپارتمان:",
+      "node_type": "menu",
+      "category_slug": "re_rent_home",
+      "required_capability": "catalog_search",
+      "sort_order": 40,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "آگهی‌های اجاره در شهرهای آلمان"
+      }
+    },
+    {
+      "code": "rent_home_help",
+      "parent_code": "rent_home",
+      "title": "راهنما",
+      "body": "در این بخش آگهی‌های اجاره قابل فیلتر بر اساس شهر، حداکثر اجاره ماهانه و حداقل تعداد اتاق هستند.",
+      "node_type": "help",
+      "category_slug": "re_rent_home",
+      "required_capability": "",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "search_node_code": "rent_home_search",
+        "list_description": "راهنمای جستجوی اجاره"
+      }
+    },
+    {
+      "code": "rent_home_search",
+      "parent_code": "rent_home",
+      "title": "جستجوی املاک",
+      "body": "نتایج املاک اجاره‌ای:",
+      "node_type": "catalog",
+      "category_slug": "re_rent_home",
+      "required_capability": "catalog_search",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "list_description": "مشاهده و فیلتر املاک اجاره‌ای",
+        "preset_filters": {},
+        "card_template": "{rooms} خواب • {area_sqm} متر • {city} • {price}",
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          },
+          {
+            "key": "max_price",
+            "label": "حداکثر اجاره ماهانه",
+            "target": "col.base_price",
+            "op": "lte",
+            "input_type": "number",
+            "unit": "EUR"
+          },
+          {
+            "key": "min_rooms",
+            "label": "حداقل اتاق",
+            "target": "attr.rooms",
+            "op": "gte",
+            "input_type": "number"
+          }
+        ]
+      }
+    },
+    {
+      "code": "rent_home_favs",
+      "parent_code": "rent_home",
+      "title": "مشاهده علاقه‌مندی‌ها",
+      "body": "املاک ذخیره‌شده شما:",
+      "node_type": "favorites",
+      "category_slug": "",
+      "required_capability": "favorites",
+      "sort_order": 30,
+      "is_active": true,
+      "config": {
+        "list_description": "لیست املاک نشان‌شده شما"
+      }
+    },
+    {
+      "code": "root_favorites",
+      "parent_code": "root",
+      "title": "علاقه‌مندی‌های من",
+      "body": "املاک ذخیره‌شده شما:",
+      "node_type": "favorites",
+      "category_slug": "",
+      "required_capability": "favorites",
+      "sort_order": 50,
+      "is_active": true,
+      "config": {
+        "list_description": "دسترسی سریع به املاک نشان‌شده"
+      }
+    },
+    {
+      "code": "member_login",
+      "parent_code": "root",
+      "title": "ورود اعضا",
+      "body": "برای ورود به حساب کاربری شماره موبایل یا ایمیل خود را ارسال کنید.",
+      "node_type": "auth",
+      "category_slug": "",
+      "required_capability": "membership",
+      "sort_order": 60,
+      "is_active": true,
+      "config": {
+        "list_description": "ورود اعضا و همگام‌سازی حساب"
+      }
+    }
+  ]
+}
