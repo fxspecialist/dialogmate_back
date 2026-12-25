@@ -28,8 +28,27 @@ from channels.models import ChannelAccount, MessageQueue
 from channels.worker import run_once
 from tenancy.schema import tenant_schema_context
 from tenancy.services import provision_tenant
-
 from tenancy.blueprints import apply_blueprint
+
+from datetime import datetime, timezone as dt_timezone
+from django.core import mail
+from bot_engine.auth import (
+    EmailOtpSender,
+    OtpSender,
+    UnsupportedOtpChannelError,
+    complete_membership_login,
+    logout_session,
+    parse_member_identifier,
+    resend_otp_challenge,
+    start_otp_challenge,
+    verify_otp_submission,
+)
+from bot_engine.normalizers import (
+    normalize_email,
+    normalize_phone_e164,
+    parse_otp_code,
+)
+from catalog.booking import create_booking
 
 
 TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
@@ -764,3 +783,552 @@ class BotEngineFlowTests(TransactionTestCase):
             self.assertEqual(session.context["nav_stack"], ["root"])
             self.assertEqual(session.context["active_filters"], {})
             self.assertIsNone(session.context["awaiting_input"])
+
+    def _enable_membership_capability(self) -> None:
+        config = dict(self.tenant.config)
+        caps = list(config.get("capabilities") or [])
+        if "membership" not in caps:
+            caps.append("membership")
+        config["capabilities"] = caps
+        self.tenant.config = config
+        self.tenant.save(update_fields=["config", "updated_at"])
+
+    def test_membership_login_and_three_channel_sync_whatsapp_telegram_instagram(self):
+        seeded_ids = self._seed_seven_invest_offerings()
+        o1_id, o2_id = seeded_ids[0], seeded_ids[1]
+
+        # Hidden while membership capability is disabled.
+        root_before = self._accept_consent()
+        self.assertNotIn("m:member_login", [a.id for a in root_before.actions])
+
+        self._enable_membership_capability()
+        mail.outbox.clear()
+        seq = 300
+
+        def send_ch(
+            channel: str,
+            ext_user: str,
+            *,
+            event_type: str = "text",
+            text: str | None = None,
+            action_id: str | None = None,
+        ) -> CanonicalResponse | None:
+            nonlocal seq
+            seq += 1
+            event = CanonicalEvent(
+                channel=channel,
+                external_user_id=ext_user,
+                message_id=f"msg.MEM_{channel}_{seq}",
+                event_type=event_type,
+                text=text,
+                action_id=action_id,
+            )
+            with tenant_schema_context(self.tenant.schema_name):
+                return handle_inbound_event(event, self.account)
+
+        def extract_latest_email_code() -> str:
+            body = mail.outbox[-1].body
+            return next(
+                line.strip()
+                for line in body.splitlines()
+                if parse_otp_code(line.strip()) is not None
+            )
+
+        # 1) WhatsApp user favorites o1 and logs in with email OTP.
+        wa_root = send_ch("whatsapp", self.user_id, event_type="action", action_id="m:root")
+        self.assertIn("m:member_login", [a.id for a in wa_root.actions])
+
+        send_ch("whatsapp", self.user_id, event_type="action", action_id=f"fav:{o1_id}")
+        prompt = send_ch("whatsapp", self.user_id, event_type="action", action_id="m:member_login")
+        self.assertEqual([a.id for a in prompt.actions], ["auth:cancel"])
+
+        bad_fmt = send_ch("whatsapp", self.user_id, event_type="text", text="ایمیل نامعتبر")
+        self.assertIn("معتبر نیست", bad_fmt.text)
+
+        unsupported_phone = send_ch("whatsapp", self.user_id, event_type="text", text="017612345678")
+        self.assertIn("فقط از طریق ایمیل", unsupported_phone.text)
+
+        otp_prompt = send_ch("whatsapp", self.user_id, event_type="text", text="Maysam@Example.DE")
+        self.assertEqual([a.id for a in otp_prompt.actions], ["auth:resend", "auth:cancel"])
+        self.assertEqual(len(mail.outbox), 1)
+        wa_code = extract_latest_email_code()
+
+        # Raw OTP must never be persisted inside ChatSession.context.
+        with tenant_schema_context(self.tenant.schema_name):
+            wa_session = ChatSession.objects.get(
+                channel="whatsapp",
+                external_user_id=self.user_id,
+            )
+            self.assertNotIn(wa_code, json.dumps(wa_session.context))
+
+        wrong_code = "000000" if wa_code != "000000" else "999999"
+        wrong_resp = send_ch("whatsapp", self.user_id, event_type="text", text=wrong_code)
+        self.assertIn("4", wrong_resp.text)
+
+        persian_wa_code = wa_code.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+        wa_logged_in = send_ch("whatsapp", self.user_id, event_type="text", text=persian_wa_code)
+        self.assertIn("maysam@example.de", wa_logged_in.text)
+        self.assertIn("واتسپ", wa_logged_in.text)
+        self.assertEqual([a.id for a in wa_logged_in.actions], ["auth:logout", "nav:back"])
+
+        # 2) Telegram guest adds overlapping o1 + unique o2 + lead, then logs in with same email.
+        tg_user = "tg_sync_99"
+        send_ch("telegram", tg_user, event_type="text", text="/start")
+        send_ch("telegram", tg_user, event_type="action", action_id="consent:accept")
+        send_ch("telegram", tg_user, event_type="action", action_id=f"fav:{o1_id}")
+        send_ch("telegram", tg_user, event_type="action", action_id=f"fav:{o2_id}")
+        send_ch("telegram", tg_user, event_type="action", action_id=f"cta:lead:{o2_id}")
+
+        # Clear handoff pause so the test can proceed immediately to login on Telegram.
+        with tenant_schema_context(self.tenant.schema_name):
+            tg_s = ChatSession.objects.select_related("contact").get(
+                channel="telegram",
+                external_user_id=tg_user,
+            )
+            tg_s.contact.bot_paused_until = None
+            tg_s.contact.save(update_fields=["bot_paused_until"])
+
+        send_ch("telegram", tg_user, event_type="action", action_id="m:member_login")
+        send_ch("telegram", tg_user, event_type="text", text="maysam@example.de")
+        tg_code = extract_latest_email_code()
+        tg_merged = send_ch("telegram", tg_user, event_type="text", text=tg_code)
+        self.assertIn("همگام‌سازی", tg_merged.text)
+        self.assertIn("واتسپ، تلگرام", tg_merged.text)
+
+        # 3) Instagram guest logs in with same email -> immediately sees both synced favorites and all 3 channels.
+        ig_user = "ig_sync_88"
+        send_ch("instagram", ig_user, event_type="text", text="سلام")
+        send_ch("instagram", ig_user, event_type="action", action_id="consent:accept")
+        send_ch("instagram", ig_user, event_type="action", action_id="m:member_login")
+        send_ch("instagram", ig_user, event_type="text", text="maysam@example.de")
+        ig_code = extract_latest_email_code()
+        ig_merged = send_ch("instagram", ig_user, event_type="text", text=ig_code)
+        self.assertIn("واتسپ، تلگرام، اینستاگرام", ig_merged.text)
+
+        ig_favs = send_ch("instagram", ig_user, event_type="action", action_id="m:root_favorites")
+        ig_fav_ids = {a.id for a in ig_favs.actions if a.id.startswith("v:")}
+        self.assertEqual(ig_fav_ids, {f"v:{o1_id}", f"v:{o2_id}"})
+
+        # 4) Logging out on Instagram detaches only Instagram without deleting member data.
+        ig_logout = send_ch("instagram", ig_user, event_type="action", action_id="auth:logout")
+        self.assertIn("خروج از حساب", ig_logout.text)
+
+        ig_favs_after = send_ch("instagram", ig_user, event_type="action", action_id="m:root_favorites")
+        self.assertEqual([a.id for a in ig_favs_after.actions], ["nav:back"])
+
+        wa_favs_after = send_ch("whatsapp", self.user_id, event_type="action", action_id="m:root_favorites")
+        wa_fav_ids = {a.id for a in wa_favs_after.actions if a.id.startswith("v:")}
+        self.assertEqual(wa_fav_ids, {f"v:{o1_id}", f"v:{o2_id}"})
+
+        wa_profile = send_ch("whatsapp", self.user_id, event_type="action", action_id="m:member_login")
+        self.assertIn("واتسپ، تلگرام", wa_profile.text)
+        self.assertNotIn("اینستاگرام", wa_profile.text)
+
+    def test_membership_otp_cancel_resend_cooldown_expiry_and_lockout(self):
+        self._enable_membership_capability()
+        self._accept_consent()
+        sender = _CapturingOtpSender()
+        seq = 400
+
+        def send_wa(*, event_type: str = "text", text=None, action_id=None):
+            nonlocal seq
+            seq += 1
+            event = CanonicalEvent(
+                channel="whatsapp",
+                external_user_id=self.user_id,
+                message_id=f"wamid.OTP_EDGE_{seq}",
+                event_type=event_type,
+                text=text,
+                action_id=action_id,
+            )
+            with tenant_schema_context(self.tenant.schema_name):
+                return handle_inbound_event(event, self.account, otp_sender=sender)
+
+        # Cancel clears workflow and returns to root.
+        send_wa(event_type="action", action_id="m:member_login")
+        cancelled = send_wa(event_type="action", action_id="auth:cancel")
+        self.assertIn("m:member_login", [a.id for a in cancelled.actions])
+
+        # Start OTP -> immediate resend blocked by cooldown.
+        send_wa(event_type="action", action_id="m:member_login")
+        send_wa(event_type="text", text="edge@example.de")
+        self.assertEqual(len(sender.sent), 1)
+        first_code = sender.sent[0]["code"]
+
+        cooldown_resp = send_wa(event_type="action", action_id="auth:resend")
+        self.assertIn("صبر کنید", cooldown_resp.text)
+        self.assertEqual(len(sender.sent), 1)
+
+        # After cooldown elapses, resend issues a fresh code and invalidates the old one.
+        with tenant_schema_context(self.tenant.schema_name):
+            s = ChatSession.objects.get(channel="whatsapp", external_user_id=self.user_id)
+            wf = dict(s.context["active_workflow"])
+            wf["resend_available_at"] = (timezone.now() - timedelta(seconds=10)).isoformat()
+            s.context["active_workflow"] = wf
+            s.save(update_fields=["context"])
+
+        send_wa(event_type="action", action_id="auth:resend")
+        self.assertEqual(len(sender.sent), 2)
+        second_code = sender.sent[1]["code"]
+
+        # Expire the active OTP -> rejected with expired notice and workflow cleared.
+        with tenant_schema_context(self.tenant.schema_name):
+            s = ChatSession.objects.get(channel="whatsapp", external_user_id=self.user_id)
+            wf = dict(s.context["active_workflow"])
+            wf["expires_at"] = (timezone.now() - timedelta(seconds=5)).isoformat()
+            s.context["active_workflow"] = wf
+            s.save(update_fields=["context"])
+
+        expired_resp = send_wa(event_type="text", text=second_code)
+        self.assertIn("به پایان رسید", expired_resp.text)
+        with tenant_schema_context(self.tenant.schema_name):
+            s = ChatSession.objects.get(channel="whatsapp", external_user_id=self.user_id)
+            self.assertIsNone(s.context.get("active_workflow"))
+
+        # Lockout after 5 wrong codes clears workflow.
+        send_wa(event_type="action", action_id="m:member_login")
+        send_wa(event_type="text", text="lockout@example.de")
+        third_code = sender.sent[2]["code"]
+        bad_code = "111111" if third_code != "111111" else "222222"
+        last_resp = None
+        for _ in range(5):
+            last_resp = send_wa(event_type="text", text=bad_code)
+
+        self.assertIsNotNone(last_resp)
+        self.assertIn("سقف مجاز", last_resp.text)
+        self.assertEqual([a.id for a in last_resp.actions], ["m:root"])
+        with tenant_schema_context(self.tenant.schema_name):
+            s = ChatSession.objects.get(channel="whatsapp", external_user_id=self.user_id)
+            self.assertIsNone(s.context.get("active_workflow"))
+            self.assertNotEqual(first_code, "")
+
+
+class MembershipNormalizerTests(SimpleTestCase):
+    def test_normalize_email(self):
+        self.assertEqual(normalize_email("  User.Test@Example.DE "), "user.test@example.de")
+        self.assertIsNone(normalize_email("not-an-email"))
+        self.assertIsNone(normalize_email(""))
+
+    def test_normalize_phone_e164(self):
+        self.assertEqual(normalize_phone_e164("۰۱۷۶ ۱۲۳۴-۵۶۷۸"), "+4917612345678")
+        self.assertEqual(normalize_phone_e164("0049 (176) 12345678"), "+4917612345678")
+        self.assertEqual(normalize_phone_e164("+98 912 345 6789"), "+989123456789")
+        self.assertIsNone(normalize_phone_e164("12345"))
+        self.assertIsNone(normalize_phone_e164("00012345678"))
+
+    def test_parse_otp_code_persian_and_separators(self):
+        self.assertEqual(parse_otp_code(" ۱۲۳-۴۵۶ "), "123456")
+        self.assertEqual(parse_otp_code("٠٩٨٧٦٥"), "098765")
+        self.assertIsNone(parse_otp_code("12345"))
+        self.assertIsNone(parse_otp_code("12ab56"))
+
+    def test_parse_member_identifier(self):
+        self.assertEqual(
+            parse_member_identifier("Ali@Example.com"),
+            ("email", "ali@example.com"),
+        )
+        self.assertEqual(
+            parse_member_identifier("0176 99887766"),
+            ("phone", "+4917699887766"),
+        )
+        self.assertIsNone(parse_member_identifier("سلام"))
+
+
+class _CapturingOtpSender(OtpSender):
+    def __init__(self, supported_types: tuple[str, ...] = ("email",)):
+        self._supported = set(supported_types)
+        self.sent: list[dict] = []
+
+    def supports(self, identifier_type: str) -> bool:
+        return identifier_type in self._supported
+
+    def send_otp(
+        self,
+        *,
+        identifier_type: str,
+        identifier: str,
+        code: str,
+        tenant_name: str,
+        ttl_seconds: int,
+    ) -> None:
+        self.sent.append(
+            {
+                "identifier_type": identifier_type,
+                "identifier": identifier,
+                "code": code,
+                "tenant_name": tenant_name,
+                "ttl_seconds": ttl_seconds,
+            }
+        )
+
+
+@override_settings(
+    CHANNEL_ENCRYPTION_KEY=TEST_FERNET_KEY,
+    OTP_TTL_SECONDS=300,
+    OTP_RESEND_COOLDOWN_SECONDS=60,
+    OTP_MAX_ATTEMPTS=5,
+    OTP_MAX_RESENDS=2,
+)
+class MembershipAuthServiceTests(TransactionTestCase):
+    def setUp(self):
+        self._schemas_to_drop: list[str] = []
+        schema_name = "tenant_p4_auth"
+        self._schemas_to_drop.append(schema_name)
+        self.tenant, _ = provision_tenant(
+            slug="p4-auth",
+            name="BordBord",
+            schema_name=schema_name,
+            blueprint="real_estate_de_v1",
+            verbosity=0,
+        )
+
+    def tearDown(self):
+        with connection.cursor() as cursor:
+            for schema_name in self._schemas_to_drop:
+                quoted = connection.ops.quote_name(schema_name)
+                cursor.execute(f"DROP SCHEMA IF EXISTS {quoted} CASCADE")
+        super().tearDown()
+
+    def test_email_otp_delivery_hashing_and_security_controls(self):
+        now = datetime(2027, 1, 5, 10, 0, tzinfo=dt_timezone.utc)
+        mail.outbox.clear()
+
+        with tenant_schema_context(self.tenant.schema_name):
+            contact = Contact.objects.create(consent_at=now)
+            session = ChatSession.objects.create(
+                contact=contact,
+                channel="whatsapp",
+                external_user_id="49176000001",
+            )
+
+            # Phone OTP raises UnsupportedOtpChannelError with default EmailOtpSender.
+            with self.assertRaises(UnsupportedOtpChannelError):
+                start_otp_challenge(
+                    session=session,
+                    identifier_type="phone",
+                    identifier="+49176000001",
+                    tenant_name=self.tenant.name,
+                    otp_sender=EmailOtpSender(),
+                    now=now,
+                )
+
+            workflow = start_otp_challenge(
+                session=session,
+                identifier_type="email",
+                identifier="member@example.de",
+                tenant_name=self.tenant.name,
+                otp_sender=EmailOtpSender(),
+                now=now,
+            )
+
+            self.assertEqual(len(mail.outbox), 1)
+            self.assertEqual(mail.outbox[0].to, ["member@example.de"])
+            self.assertIn("BordBord", mail.outbox[0].subject)
+
+            # Extract sent 6-digit code and confirm raw code is never stored in workflow.
+            code_line = next(
+                line.strip()
+                for line in mail.outbox[0].body.splitlines()
+                if parse_otp_code(line.strip()) is not None
+            )
+            self.assertNotIn(code_line, json.dumps(workflow))
+
+            # Cooldown blocks immediate resend.
+            cooldown_res = resend_otp_challenge(
+                session=session,
+                workflow=workflow,
+                tenant_name=self.tenant.name,
+                now=now + timedelta(seconds=20),
+            )
+            self.assertFalse(cooldown_res.ok)
+            self.assertEqual(cooldown_res.status, "cooldown")
+            self.assertEqual(cooldown_res.wait_seconds, 40)
+
+            # Invalid format does not burn attempts.
+            fmt_res = verify_otp_submission(
+                session=session,
+                workflow=workflow,
+                raw_code="abc",
+                now=now + timedelta(seconds=30),
+            )
+            self.assertFalse(fmt_res.ok)
+            self.assertEqual(fmt_res.status, "invalid_format")
+            self.assertEqual(fmt_res.remaining_attempts, 5)
+
+            # Expired OTP is rejected.
+            exp_res = verify_otp_submission(
+                session=session,
+                workflow=workflow,
+                raw_code=code_line,
+                now=now + timedelta(seconds=301),
+            )
+            self.assertFalse(exp_res.ok)
+            self.assertEqual(exp_res.status, "expired")
+
+            # Valid code with Persian digits succeeds.
+            persian_code = code_line.translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+            ok_res = verify_otp_submission(
+                session=session,
+                workflow=workflow,
+                raw_code=persian_code,
+                now=now + timedelta(seconds=45),
+            )
+            self.assertTrue(ok_res.ok)
+            self.assertEqual(ok_res.status, "verified")
+
+            # Five wrong codes lock the challenge.
+            sender = _CapturingOtpSender()
+            wf2 = start_otp_challenge(
+                session=session,
+                identifier_type="email",
+                identifier="lock@example.de",
+                tenant_name=self.tenant.name,
+                otp_sender=sender,
+                now=now,
+            )
+            wrong_code = "000000" if sender.sent[0]["code"] != "000000" else "999999"
+            current_wf = wf2
+            for attempt_idx in range(5):
+                res = verify_otp_submission(
+                    session=session,
+                    workflow=current_wf,
+                    raw_code=wrong_code,
+                    now=now + timedelta(seconds=10),
+                )
+                self.assertFalse(res.ok)
+                if attempt_idx < 4:
+                    self.assertEqual(res.status, "invalid_code")
+                    current_wf = res.workflow
+                else:
+                    self.assertEqual(res.status, "locked")
+                    self.assertIsNone(res.workflow)
+
+    def test_complete_membership_login_merges_contacts_across_channels_and_logout(self):
+        now = datetime(2027, 1, 4, 7, 0, tzinfo=dt_timezone.utc)
+        slot = datetime(2027, 1, 4, 10, 0, tzinfo=dt_timezone.utc)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            o1 = Offering.objects.create(
+                category_slug="re_invest_apt",
+                title="ملک مشترک",
+                base_price=Decimal("295000.00"),
+            )
+            o2 = Offering.objects.create(
+                category_slug="re_invest_apt",
+                title="ملک مهمان",
+                base_price=Decimal("350000.00"),
+            )
+            svc = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت",
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={"resource_key": "merge_team", "duration_min": 60},
+            )
+
+            wa_contact = Contact.objects.create(
+                full_name="Maysam",
+                consent_at=now - timedelta(days=2),
+            )
+            wa_session = ChatSession.objects.create(
+                contact=wa_contact,
+                channel="whatsapp",
+                external_user_id="49176111111",
+            )
+            Interaction.objects.create(
+                contact=wa_contact,
+                offering=o1,
+                kind=Interaction.Kind.FAVORITE,
+            )
+
+            member, merged_first = complete_membership_login(
+                wa_session,
+                identifier_type="email",
+                identifier="maysam@example.de",
+            )
+            self.assertFalse(merged_first)
+            self.assertTrue(member.is_member)
+            self.assertEqual(member.email, "maysam@example.de")
+
+            # Guest on Telegram adds overlapping favorite (o1), unique favorite (o2), a lead, and a booking.
+            tg_guest = Contact.objects.create(
+                phone="+49176222222",
+                consent_at=now - timedelta(days=5),
+            )
+            tg_session = ChatSession.objects.create(
+                contact=tg_guest,
+                channel="telegram",
+                external_user_id="987654321",
+            )
+            Interaction.objects.create(
+                contact=tg_guest,
+                offering=o1,
+                kind=Interaction.Kind.FAVORITE,
+            )
+            Interaction.objects.create(
+                contact=tg_guest,
+                offering=o2,
+                kind=Interaction.Kind.FAVORITE,
+            )
+            Interaction.objects.create(
+                contact=tg_guest,
+                offering=o2,
+                kind=Interaction.Kind.LEAD,
+                payload={"note": "از تلگرام"},
+            )
+            create_booking(contact=tg_guest, offering=svc, start_dt=slot, now=now)
+
+            merged_member, merged_second = complete_membership_login(
+                tg_session,
+                identifier_type="email",
+                identifier="maysam@example.de",
+            )
+            self.assertTrue(merged_second)
+            self.assertEqual(merged_member.id, member.id)
+            self.assertEqual(tg_session.contact_id, member.id)
+            self.assertEqual(Contact.objects.count(), 1)
+            self.assertEqual(merged_member.full_name, "Maysam")
+            self.assertEqual(merged_member.phone, "+49176222222")
+            self.assertEqual(merged_member.consent_at, now - timedelta(days=5))
+
+            connected_channels = set(
+                ChatSession.objects.filter(contact=merged_member).values_list(
+                    "channel",
+                    flat=True,
+                )
+            )
+            self.assertEqual(connected_channels, {"whatsapp", "telegram"})
+
+            fav_ids = set(
+                Interaction.objects.filter(
+                    contact=merged_member,
+                    kind=Interaction.Kind.FAVORITE,
+                ).values_list("offering_id", flat=True)
+            )
+            self.assertEqual(fav_ids, {o1.id, o2.id})
+            self.assertEqual(
+                Interaction.objects.filter(
+                    contact=merged_member,
+                    kind=Interaction.Kind.LEAD,
+                ).count(),
+                1,
+            )
+            self.assertEqual(
+                Interaction.objects.filter(
+                    contact=merged_member,
+                    kind=Interaction.Kind.BOOKING,
+                ).count(),
+                1,
+            )
+
+            # Logging out Telegram detaches only Telegram without deleting member data.
+            detached_guest = logout_session(tg_session)
+            self.assertNotEqual(detached_guest.id, merged_member.id)
+            self.assertFalse(detached_guest.is_member)
+            self.assertEqual(detached_guest.consent_at, merged_member.consent_at)
+            self.assertEqual(
+                Interaction.objects.filter(
+                    contact=merged_member,
+                    kind=Interaction.Kind.FAVORITE,
+                ).count(),
+                2,
+            )

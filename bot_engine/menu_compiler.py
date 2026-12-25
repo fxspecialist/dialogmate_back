@@ -2,6 +2,8 @@
 from typing import Any
 
 from bot_engine.lexicon import LexiconResolver
+from bot_engine.models import Contact
+from catalog.booking import AvailableDay, TimeSlot
 from catalog.formatters import (
     format_active_filters_banner,
     format_card_description,
@@ -15,11 +17,17 @@ from catalog.query import (
     get_distinct_filter_options,
 )
 from channels.adapters.base import ActionItem, CanonicalResponse
-from catalog.booking import AvailableDay, TimeSlot
 
 
 MAX_CATALOG_ROWS = 5
 MAX_LIST_OPTIONS = 9
+
+CHANNEL_DISPLAY_ORDER = ("whatsapp", "telegram", "instagram")
+CHANNEL_DISPLAY_LABELS = {
+    "whatsapp": "واتسپ",
+    "telegram": "تلگرام",
+    "instagram": "اینستاگرام",
+}
 
 
 def has_capability(
@@ -484,4 +492,75 @@ def compile_booking_slots_response(
         text="\n".join(lines),
         actions=actions,
         list_button_label="انتخاب ساعت",
+    )
+
+
+def compile_auth_identifier_prompt(
+    *,
+    recipient_id: str,
+    node: MenuNode | None,
+    tenant_config: dict[str, Any] | None,
+    error_message: str = "",
+) -> CanonicalResponse:
+    lexicon = LexiconResolver.for_node(tenant_config, node)
+    text = error_message or lexicon.get("auth_prompt_identifier")
+    return CanonicalResponse(
+        recipient_id=recipient_id,
+        text=text,
+        actions=[ActionItem(id="auth:cancel", title=lexicon.get("auth_cancel_btn"))],
+    )
+
+
+def compile_auth_otp_prompt(
+    *,
+    recipient_id: str,
+    node: MenuNode | None,
+    identifier: str,
+    tenant_config: dict[str, Any] | None,
+    notice: str = "",
+) -> CanonicalResponse:
+    lexicon = LexiconResolver.for_node(tenant_config, node)
+    text = notice or lexicon.get("auth_otp_sent").format(identifier=identifier)
+    return CanonicalResponse(
+        recipient_id=recipient_id,
+        text=text,
+        actions=[
+            ActionItem(id="auth:resend", title=lexicon.get("auth_resend_btn")),
+            ActionItem(id="auth:cancel", title=lexicon.get("auth_cancel_btn")),
+        ],
+    )
+
+
+def compile_member_profile_response(
+    *,
+    recipient_id: str,
+    node: MenuNode | None,
+    contact: Contact,
+    connected_channels: list[str],
+    tenant_config: dict[str, Any] | None,
+    notice: str = "",
+) -> CanonicalResponse:
+    lexicon = LexiconResolver.for_node(tenant_config, node)
+    lines: list[str] = [notice or lexicon.get("auth_profile_header")]
+
+    if contact.email:
+        lines.append(f"ایمیل: {contact.email}")
+    if contact.phone:
+        lines.append(f"شماره تماس: {contact.phone}")
+
+    ordered_channels = [ch for ch in CHANNEL_DISPLAY_ORDER if ch in connected_channels]
+    ordered_channels.extend(
+        sorted(ch for ch in connected_channels if ch not in CHANNEL_DISPLAY_ORDER)
+    )
+    if ordered_channels:
+        labels = [CHANNEL_DISPLAY_LABELS.get(ch, ch) for ch in ordered_channels]
+        lines.append("پیام‌رسان‌های متصل: " + "، ".join(labels))
+
+    return CanonicalResponse(
+        recipient_id=recipient_id,
+        text="\n".join(lines),
+        actions=[
+            ActionItem(id="auth:logout", title=lexicon.get("auth_logout_btn")),
+            ActionItem(id="nav:back", title=lexicon.get("back_btn")),
+        ],
     )

@@ -2,6 +2,9 @@
 from decimal import Decimal, InvalidOperation
 import re
 
+from django.core.exceptions import ValidationError
+from django.core.validators import EmailValidator
+
 PERSIAN_ARABIC_DIGITS = str.maketrans(
     "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫٬",
     "01234567890123456789.,",
@@ -13,6 +16,10 @@ STRIP_UNIT_RE = re.compile(
     r"(€|\$|£|\beur\b|\beuro\b|\busd\b|\bchf\b|یورو|تومان|متر)",
     re.IGNORECASE,
 )
+
+PHONE_SEPARATOR_RE = re.compile(r"[\s\-\(\)\./]+")
+E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
+EMAIL_VALIDATOR = EmailValidator()
 
 
 def normalize_digits(raw_text: str) -> str:
@@ -67,3 +74,50 @@ def decimal_to_json_number(value: Decimal) -> int | float:
     if value == value.to_integral_value():
         return int(value)
     return float(value)
+
+
+def normalize_email(raw_text: str) -> str | None:
+    candidate = (raw_text or "").strip().lower()
+    if not candidate or len(candidate) > 254:
+        return None
+    try:
+        EMAIL_VALIDATOR(candidate)
+    except ValidationError:
+        return None
+    return candidate
+
+
+def normalize_phone_e164(
+    raw_text: str,
+    default_country_code: str = "+49",
+) -> str | None:
+    if not raw_text or not raw_text.strip():
+        return None
+
+    cleaned = normalize_digits(raw_text).strip()
+    cleaned = PHONE_SEPARATOR_RE.sub("", cleaned)
+    if not cleaned:
+        return None
+
+    if cleaned.startswith("00"):
+        cleaned = f"+{cleaned[2:]}"
+    elif cleaned.startswith("0"):
+        prefix = (default_country_code or "+49").strip()
+        if not prefix.startswith("+"):
+            prefix = f"+{prefix}"
+        cleaned = f"{prefix}{cleaned[1:]}"
+
+    if not E164_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def parse_otp_code(raw_text: str, length: int = 6) -> str | None:
+    if not raw_text or not raw_text.strip():
+        return None
+
+    cleaned = normalize_digits(raw_text).strip()
+    cleaned = re.sub(r"[\s\-]+", "", cleaned)
+    if not re.fullmatch(rf"\d{{{length}}}", cleaned):
+        return None
+    return cleaned

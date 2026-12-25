@@ -4,6 +4,20 @@ from typing import Any
 
 from django.utils import timezone
 
+from bot_engine.auth import (
+    OtpSender,
+    STEP_AWAITING_IDENTIFIER,
+    STEP_AWAITING_OTP,
+    UnsupportedOtpChannelError,
+    WORKFLOW_TYPE_MEMBERSHIP,
+    build_awaiting_identifier_workflow,
+    complete_membership_login,
+    logout_session,
+    parse_member_identifier,
+    resend_otp_challenge,
+    start_otp_challenge,
+    verify_otp_submission,
+)
 from bot_engine.lexicon import LexiconResolver
 from bot_engine.flows import (
     build_filter_flow_response,
@@ -11,6 +25,8 @@ from bot_engine.flows import (
     parse_filter_flow_submission,
 )
 from bot_engine.menu_compiler import (
+    compile_auth_identifier_prompt,
+    compile_auth_otp_prompt,
     compile_booking_days_response,
     compile_booking_slots_response,
     compile_catalog_response,
@@ -18,6 +34,7 @@ from bot_engine.menu_compiler import (
     compile_favorites_response,
     compile_filter_menu_response,
     compile_help_response,
+    compile_member_profile_response,
     compile_menu_response,
     compile_offering_detail_response,
     get_visible_filters,
@@ -156,6 +173,40 @@ def _resolve_catalog_node(
     return None
 
 
+def _resolve_auth_node(context: dict[str, Any]) -> MenuNode | None:
+    current_code = str(context.get("current_node") or "").strip()
+    if current_code:
+        node = (
+            MenuNode.objects.select_related("parent")
+            .filter(
+                code=current_code,
+                node_type=MenuNode.NodeType.AUTH,
+                is_active=True,
+            )
+            .first()
+        )
+        if node is not None:
+            return node
+
+    return (
+        MenuNode.objects.select_related("parent")
+        .filter(
+            node_type=MenuNode.NodeType.AUTH,
+            is_active=True,
+        )
+        .order_by("sort_order", "id")
+        .first()
+    )
+
+
+def _get_connected_channels(contact: Contact) -> list[str]:
+    return list(
+        ChatSession.objects.filter(contact=contact)
+        .values_list("channel", flat=True)
+        .distinct()
+    )
+
+
 def _build_consent_response(
     recipient_id: str,
     tenant_config: dict[str, Any],
@@ -189,6 +240,8 @@ def _render_menu_node(
 ) -> CanonicalResponse:
     context = session.context
     context["awaiting_input"] = None
+    if node.node_type != MenuNode.NodeType.AUTH:
+        context["active_workflow"] = None
 
     if push:
         _push_stack(context, node.code)
@@ -246,6 +299,27 @@ def _render_menu_node(
         return compile_favorites_response(
             recipient_id=recipient_id,
             offerings=fav_offerings,
+            node=node,
+            tenant_config=tenant_config,
+        )
+
+    if node.node_type == MenuNode.NodeType.AUTH:
+        if not has_capability(tenant_config, "membership"):
+            return _render_root(recipient_id, session, tenant_config)
+
+        if session.contact.is_member:
+            context["active_workflow"] = None
+            return compile_member_profile_response(
+                recipient_id=recipient_id,
+                node=node,
+                contact=session.contact,
+                connected_channels=_get_connected_channels(session.contact),
+                tenant_config=tenant_config,
+            )
+
+        context["active_workflow"] = build_awaiting_identifier_workflow()
+        return compile_auth_identifier_prompt(
+            recipient_id=recipient_id,
             node=node,
             tenant_config=tenant_config,
         )
@@ -492,6 +566,7 @@ def _handle_back(
 ) -> CanonicalResponse:
     context = session.context
     context["awaiting_input"] = None
+    context["active_workflow"] = None
     stack = list(context.get("nav_stack") or ["root"])
     if len(stack) > 1:
         stack.pop()
@@ -519,12 +594,87 @@ def _handle_action(
     action_id: str,
     session: ChatSession,
     tenant_config: dict[str, Any],
+    tenant_name: str = "",
+    otp_sender: OtpSender | None = None,
 ) -> CanonicalResponse:
     context = session.context
     context["awaiting_input"] = None
+    if not action_id.startswith("auth:"):
+        context["active_workflow"] = None
 
     if action_id == "nav:back":
         return _handle_back(recipient_id, session, tenant_config)
+
+    if action_id == "auth:cancel":
+        context["active_workflow"] = None
+        return _handle_back(recipient_id, session, tenant_config)
+
+    if action_id == "auth:resend":
+        if not has_capability(tenant_config, "membership"):
+            return _render_root(recipient_id, session, tenant_config)
+
+        workflow = context.get("active_workflow")
+        if not isinstance(workflow, dict):
+            return _render_root(recipient_id, session, tenant_config)
+
+        auth_node = _resolve_auth_node(context)
+        lexicon = LexiconResolver.for_node(tenant_config, auth_node)
+        result = resend_otp_challenge(
+            session=session,
+            workflow=workflow,
+            tenant_name=tenant_name or "DialogMate",
+            otp_sender=otp_sender,
+        )
+
+        if result.ok and result.workflow is not None:
+            context["active_workflow"] = result.workflow
+            return compile_auth_otp_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                identifier=str(result.workflow["identifier"]),
+                tenant_config=tenant_config,
+            )
+
+        if result.status == "cooldown":
+            context["active_workflow"] = result.workflow
+            return compile_auth_otp_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                identifier=str(workflow.get("identifier") or ""),
+                tenant_config=tenant_config,
+                notice=lexicon.get("auth_resend_cooldown").format(
+                    wait_seconds=result.wait_seconds
+                ),
+            )
+
+        if result.status == "max_resends":
+            context["active_workflow"] = result.workflow
+            return compile_auth_otp_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                identifier=str(workflow.get("identifier") or ""),
+                tenant_config=tenant_config,
+                notice=lexicon.get("auth_resend_limit"),
+            )
+
+        context["active_workflow"] = None
+        return _render_root(recipient_id, session, tenant_config)
+
+    if action_id == "auth:logout":
+        if not has_capability(tenant_config, "membership"):
+            return _render_root(recipient_id, session, tenant_config)
+
+        auth_node = _resolve_auth_node(context)
+        lexicon = LexiconResolver.for_node(tenant_config, auth_node)
+        if session.contact.is_member:
+            logout_session(session)
+
+        session.context = _default_context()
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=lexicon.get("auth_logout_success"),
+            actions=[ActionItem(id="m:root", title=lexicon.get("main_menu_btn"))],
+        )
 
     if action_id == "m:root":
         return _render_root(recipient_id, session, tenant_config)
@@ -1063,9 +1213,146 @@ def _handle_flow_submission(
     )
 
 
+def _handle_membership_workflow(
+    *,
+    recipient_id: str,
+    raw_text: str,
+    session: ChatSession,
+    tenant_name: str,
+    tenant_config: dict[str, Any],
+    otp_sender: OtpSender | None = None,
+) -> CanonicalResponse:
+    context = session.context
+    if not has_capability(tenant_config, "membership"):
+        context["active_workflow"] = None
+        return _render_root(recipient_id, session, tenant_config)
+
+    workflow = context.get("active_workflow")
+    if not isinstance(workflow, dict) or workflow.get("type") != WORKFLOW_TYPE_MEMBERSHIP:
+        context["active_workflow"] = None
+        return _render_root(recipient_id, session, tenant_config)
+
+    auth_node = _resolve_auth_node(context)
+    lexicon = LexiconResolver.for_node(tenant_config, auth_node)
+    step = workflow.get("step")
+
+    if step == STEP_AWAITING_IDENTIFIER:
+        parsed = parse_member_identifier(
+            raw_text,
+            default_country_code=tenant_config.get("default_country_code"),
+        )
+        if parsed is None:
+            return compile_auth_identifier_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                tenant_config=tenant_config,
+                error_message=lexicon.get("auth_invalid_identifier"),
+            )
+
+        identifier_type, identifier = parsed
+        try:
+            new_workflow = start_otp_challenge(
+                session=session,
+                identifier_type=identifier_type,
+                identifier=identifier,
+                tenant_name=tenant_name or "DialogMate",
+                otp_sender=otp_sender,
+            )
+        except UnsupportedOtpChannelError:
+            return compile_auth_identifier_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                tenant_config=tenant_config,
+                error_message=lexicon.get("auth_unsupported_identifier"),
+            )
+
+        context["active_workflow"] = new_workflow
+        return compile_auth_otp_prompt(
+            recipient_id=recipient_id,
+            node=auth_node,
+            identifier=identifier,
+            tenant_config=tenant_config,
+        )
+
+    if step == STEP_AWAITING_OTP:
+        result = verify_otp_submission(
+            session=session,
+            workflow=workflow,
+            raw_code=raw_text,
+        )
+        if result.ok:
+            identifier_type = str(workflow["identifier_type"])
+            identifier = str(workflow["identifier"])
+            contact, was_merged = complete_membership_login(
+                session,
+                identifier_type=identifier_type,
+                identifier=identifier,
+            )
+            context["active_workflow"] = None
+            notice = (
+                lexicon.get("auth_login_merged")
+                if was_merged
+                else lexicon.get("auth_login_success")
+            )
+            return compile_member_profile_response(
+                recipient_id=recipient_id,
+                node=auth_node,
+                contact=contact,
+                connected_channels=_get_connected_channels(contact),
+                tenant_config=tenant_config,
+                notice=notice,
+            )
+
+        context["active_workflow"] = result.workflow
+        identifier = str(workflow.get("identifier") or "")
+
+        if result.status == "invalid_format":
+            return compile_auth_otp_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                identifier=identifier,
+                tenant_config=tenant_config,
+                notice=lexicon.get("auth_otp_invalid_format"),
+            )
+
+        if result.status == "invalid_code":
+            return compile_auth_otp_prompt(
+                recipient_id=recipient_id,
+                node=auth_node,
+                identifier=identifier,
+                tenant_config=tenant_config,
+                notice=lexicon.get("auth_otp_invalid_code").format(
+                    remaining=result.remaining_attempts
+                ),
+            )
+
+        if result.status == "expired":
+            actions: list[ActionItem] = []
+            if auth_node is not None:
+                actions.append(ActionItem(id=f"m:{auth_node.code}", title=auth_node.title))
+            actions.append(ActionItem(id="m:root", title=lexicon.get("main_menu_btn")))
+            return CanonicalResponse(
+                recipient_id=recipient_id,
+                text=lexicon.get("auth_otp_expired"),
+                actions=actions,
+            )
+
+        if result.status == "locked":
+            return CanonicalResponse(
+                recipient_id=recipient_id,
+                text=lexicon.get("auth_otp_locked"),
+                actions=[ActionItem(id="m:root", title=lexicon.get("main_menu_btn"))],
+            )
+
+    context["active_workflow"] = None
+    return _render_root(recipient_id, session, tenant_config)
+
+
 def handle_inbound_event(
     event: CanonicalEvent,
     account: ChannelAccount,
+    *,
+    otp_sender: OtpSender | None = None,
 ) -> CanonicalResponse | None:
     tenant_config = dict(account.tenant.config or {})
     recipient_id = event.external_user_id
@@ -1096,6 +1383,8 @@ def handle_inbound_event(
             action_id=event.action_id,
             session=session,
             tenant_config=tenant_config,
+            tenant_name=account.tenant.name,
+            otp_sender=otp_sender,
         )
     elif event.event_type == "flow":
         response = _handle_flow_submission(
@@ -1106,10 +1395,23 @@ def handle_inbound_event(
         )
     elif event.event_type == "text":
         normalized = normalize_command_text(event.text or "")
+        active_workflow = session.context.get("active_workflow")
         if normalized in MAIN_MENU_COMMANDS:
             response = _render_root(recipient_id, session, tenant_config)
         elif normalized in BACK_COMMANDS:
             response = _handle_back(recipient_id, session, tenant_config)
+        elif (
+            isinstance(active_workflow, dict)
+            and active_workflow.get("type") == WORKFLOW_TYPE_MEMBERSHIP
+        ):
+            response = _handle_membership_workflow(
+                recipient_id=recipient_id,
+                raw_text=event.text or "",
+                session=session,
+                tenant_name=account.tenant.name,
+                tenant_config=tenant_config,
+                otp_sender=otp_sender,
+            )
         elif session.context.get("awaiting_input"):
             response = _handle_awaiting_input(
                 recipient_id=recipient_id,
