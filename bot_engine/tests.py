@@ -1,6 +1,9 @@
 # File: bot_engine/tests.py
 from datetime import timedelta
 from decimal import Decimal
+import json
+from pathlib import Path
+from django.conf import settings
 
 from cryptography.fernet import Fernet
 from django.db import connection
@@ -23,6 +26,9 @@ from channels.models import ChannelAccount, MessageQueue
 from channels.worker import run_once
 from tenancy.schema import tenant_schema_context
 from tenancy.services import provision_tenant
+
+from tenancy.blueprints import apply_blueprint
+
 
 TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
 
@@ -421,3 +427,219 @@ class BotEngineFlowTests(TransactionTestCase):
         with tenant_schema_context(self.tenant.schema_name):
             self.assertEqual(ChatSession.objects.count(), 1)
             self.assertEqual(MenuNode.objects.filter(code="root").count(), 1)
+
+    def test_hybrid_real_estate_and_services_blueprint_with_booking_conflict(self):
+        apply_blueprint(self.tenant, "services_de_v1")
+        self.tenant.refresh_from_db()
+        self._seed_seven_invest_offerings()
+
+        with tenant_schema_context(self.tenant.schema_name):
+            service_offering = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت کامل آپارتمان",
+                summary="تیم حرفه‌ای نظافت در دوسلدورف",
+                base_price=Decimal("85.00"),
+                pricing_model=Offering.PricingModel.HOURLY,
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={
+                    "city": "Düsseldorf",
+                    "duration_min": 60,
+                    "resource_key": "clean_1",
+                    "booking": {
+                        "working_weekdays": [0, 1, 2, 3, 4, 5, 6],
+                        "workday_start": "08:00",
+                        "workday_end": "20:00",
+                        "days_ahead": 7,
+                        "min_lead_minutes": 15,
+                    },
+                },
+            )
+            service_id = service_offering.id
+
+        root_resp = self._accept_consent()
+        root_ids = [a.id for a in root_resp.actions]
+        self.assertIn("m:invest_apt", root_ids)
+        self.assertIn("m:services_root", root_ids)
+
+        # Real estate branch uses real-estate lexicon.
+        re_page = self._send_event(event_type="action", action_id="m:invest_apt_search", msg_seq=3)
+        re_more = next(a for a in re_page.actions if a.id == "p:next")
+        self.assertEqual(re_more.title, "املاک بیشتر")
+
+        # Services branch uses branch-scoped service lexicon.
+        svc_menu = self._send_event(event_type="action", action_id="m:services_root", msg_seq=4)
+        svc_menu_ids = [a.id for a in svc_menu.actions]
+        self.assertIn("m:services_cleaning", svc_menu_ids)
+        self.assertNotIn("m:services_viewing", svc_menu_ids)
+
+        svc_list = self._send_event(event_type="action", action_id="m:services_cleaning", msg_seq=5)
+        self.assertIn(f"v:{service_id}", [a.id for a in svc_list.actions])
+
+        svc_detail = self._send_event(event_type="action", action_id=f"v:{service_id}", msg_seq=6)
+        book_btn = next(a for a in svc_detail.actions if a.id == f"cta:book:{service_id}")
+        self.assertEqual(book_btn.title, "رزرو نوبت")
+
+        days_resp = self._send_event(
+            event_type="action",
+            action_id=f"cta:book:{service_id}",
+            msg_seq=7,
+        )
+        first_day_action = next(a for a in days_resp.actions if a.id.startswith("bk:day:"))
+
+        slots_resp = self._send_event(
+            event_type="action",
+            action_id=first_day_action.id,
+            msg_seq=8,
+        )
+        first_slot_action = next(a for a in slots_resp.actions if a.id.startswith("bk:slot:"))
+
+        confirmed = self._send_event(
+            event_type="action",
+            action_id=first_slot_action.id,
+            msg_seq=9,
+        )
+        self.assertIn("ثبت شد", confirmed.text)
+
+        # A second user attempting the exact same slot must receive a conflict notice and fresh slots.
+        second_user_event = CanonicalEvent(
+            channel="whatsapp",
+            external_user_id="49176111222",
+            message_id="wamid.CONFLICT_1",
+            event_type="action",
+            action_id=first_slot_action.id,
+        )
+        with tenant_schema_context(self.tenant.schema_name):
+            second_contact = Contact.objects.create(consent_at=timezone.now())
+            ChatSession.objects.create(
+                contact=second_contact,
+                channel="whatsapp",
+                external_user_id="49176111222",
+                context={"current_node": "services_cleaning", "nav_stack": ["root"]},
+            )
+            conflict_resp = handle_inbound_event(second_user_event, self.account)
+
+        self.assertIsNotNone(conflict_resp)
+        self.assertIn("رزرو شد", conflict_resp.text)
+        self.assertNotIn(first_slot_action.id, [a.id for a in conflict_resp.actions])
+
+    def test_whatsapp_filter_flow_submission_clearing_and_non_whatsapp_fallback(self):
+        seeded_ids = self._seed_seven_invest_offerings()
+
+        config = dict(self.tenant.config)
+        config["whatsapp_flows"] = {
+            "catalog_filter": {
+                "flow_id": "9988776655",
+                "screen": "FILTER_SCREEN",
+                "cta": "تنظیم فیلترها",
+            }
+        }
+        self.tenant.config = config
+        self.tenant.save(update_fields=["config", "updated_at"])
+
+        self._accept_consent()
+        self._send_event(event_type="action", action_id="m:invest_apt_search", msg_seq=3)
+
+        # On WhatsApp with flow_id configured, flt:menu returns a WhatsApp Flow payload.
+        flow_prompt = self._send_event(event_type="action", action_id="flt:menu", msg_seq=4)
+        self.assertIsNotNone(flow_prompt.flow)
+        self.assertEqual(flow_prompt.flow["flow_id"], "9988776655")
+        self.assertEqual(flow_prompt.flow["flow_token"], "flt:invest_apt_search")
+        init_data = flow_prompt.flow["action_payload"]["data"]
+        self.assertTrue(init_data["show_city"])
+        self.assertEqual(init_data["city_options"][0]["id"], "__all__")
+
+        wa_payload = WhatsAppAdapter().build_api_payload(flow_prompt)
+        self.assertEqual(wa_payload["interactive"]["type"], "flow")
+
+        # Submitting all three filters at once via nfm_reply updates results immediately.
+        flow_submit_event = CanonicalEvent(
+            channel="whatsapp",
+            external_user_id=self.user_id,
+            message_id="wamid.FLOW_SUB_1",
+            event_type="flow",
+            form_data={
+                "flow_token": "flt:invest_apt_search",
+                "city": "Düsseldorf",
+                "max_price": "۳۵۰,۰۰۰",
+                "min_rooms": "۳",
+            },
+        )
+        with tenant_schema_context(self.tenant.schema_name):
+            filtered = handle_inbound_event(flow_submit_event, self.account)
+
+        matched_ids = [a.id for a in filtered.actions if a.id.startswith("v:")]
+        self.assertEqual(matched_ids, [f"v:{seeded_ids[1]}"])
+        self.assertIn("Düsseldorf", filtered.text)
+
+        # Invalid numeric field returns validation error without wiping valid state.
+        bad_flow_event = CanonicalEvent(
+            channel="whatsapp",
+            external_user_id=self.user_id,
+            message_id="wamid.FLOW_SUB_BAD",
+            event_type="flow",
+            form_data={
+                "flow_token": "flt:invest_apt_search",
+                "max_price": "ارزان",
+            },
+        )
+        with tenant_schema_context(self.tenant.schema_name):
+            bad_resp = handle_inbound_event(bad_flow_event, self.account)
+        self.assertIn("نامعتبر", bad_resp.text)
+
+        # Submitting __all__ and empty strings clears filters.
+        clear_flow_event = CanonicalEvent(
+            channel="whatsapp",
+            external_user_id=self.user_id,
+            message_id="wamid.FLOW_SUB_CLEAR",
+            event_type="flow",
+            form_data={
+                "flow_token": "flt:invest_apt_search",
+                "city": "__all__",
+                "max_price": "",
+                "min_rooms": "",
+            },
+        )
+        with tenant_schema_context(self.tenant.schema_name):
+            cleared = handle_inbound_event(clear_flow_event, self.account)
+        self.assertNotIn("فیلترهای فعال", cleared.text)
+        self.assertEqual(len([a for a in cleared.actions if a.id.startswith("v:")]), 5)
+
+        # Non-WhatsApp channels always fall back to the step-by-step filter menu.
+        tg_event = CanonicalEvent(
+            channel="telegram",
+            external_user_id="tg_user_1",
+            message_id="tg_msg_1",
+            event_type="action",
+            action_id="flt:menu",
+        )
+        with tenant_schema_context(self.tenant.schema_name):
+            tg_contact = Contact.objects.create(consent_at=timezone.now())
+            ChatSession.objects.create(
+                contact=tg_contact,
+                channel="telegram",
+                external_user_id="tg_user_1",
+                context={
+                    "current_node": "invest_apt_search",
+                    "catalog_node": "invest_apt_search",
+                    "nav_stack": ["root", "invest_apt_search"],
+                    "active_filters": {},
+                },
+            )
+            tg_resp = handle_inbound_event(tg_event, self.account)
+
+        self.assertIsNone(tg_resp.flow)
+        self.assertIn("flt:set:city", [a.id for a in tg_resp.actions])
+
+    def test_sample_real_estate_filter_flow_json_is_valid(self):
+        flow_path = (
+            Path(settings.BASE_DIR)
+            / "blueprints"
+            / "whatsapp_flows"
+            / "real_estate_filter_flow_v3.json"
+        )
+        with flow_path.open("r", encoding="utf-8") as fh:
+            flow_json = json.load(fh)
+
+        self.assertEqual(flow_json["version"], "3.1")
+        self.assertEqual(flow_json["screens"][0]["id"], "FILTER_SCREEN")
+        self.assertTrue(flow_json["screens"][0]["terminal"])

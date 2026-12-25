@@ -1,0 +1,100 @@
+{
+  "version": "3.1",
+  "screens": [
+    {
+      "id": "FILTER_SCREEN",
+      "title": "فیلتر جستجوی املاک",
+      "terminal": true,
+      "data": {
+        "show_city": {
+          "type": "boolean",
+          "__example__": true
+        },
+        "city_options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          },
+          "__example__": [
+            {
+              "id": "__all__",
+              "title": "همه موارد"
+            },
+            {
+              "id": "Düsseldorf",
+              "title": "Düsseldorf"
+            }
+          ]
+        },
+        "initial_city": {
+          "type": "string",
+          "__example__": "__all__"
+        },
+        "initial_max_price": {
+          "type": "string",
+          "__example__": ""
+        },
+        "initial_min_rooms": {
+          "type": "string",
+          "__example__": ""
+        }
+      },
+      "layout": {
+        "type": "SingleColumnLayout",
+        "children": [
+          {
+            "type": "Form",
+            "name": "filter_form",
+            "children": [
+              {
+                "type": "Dropdown",
+                "name": "city",
+                "label": "شهر",
+                "required": false,
+                "visible": "${data.show_city}",
+                "data-source": "${data.city_options}",
+                "init-value": "${data.initial_city}"
+              },
+              {
+                "type": "TextInput",
+                "name": "max_price",
+                "label": "حداکثر مبلغ (EUR)",
+                "input-type": "number",
+                "required": false,
+                "init-value": "${data.initial_max_price}"
+              },
+              {
+                "type": "TextInput",
+                "name": "min_rooms",
+                "label": "حداقل تعداد اتاق",
+                "input-type": "number",
+                "required": false,
+                "init-value": "${data.initial_min_rooms}"
+              },
+              {
+                "type": "Footer",
+                "label": "اعمال فیلترها",
+                "on-click-action": {
+                  "name": "complete",
+                  "payload": {
+                    "city": "${form.city}",
+                    "max_price": "${form.max_price}",
+                    "min_rooms": "${form.min_rooms}"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -10,6 +10,9 @@ from tenancy.blueprints import apply_blueprint
 from tenancy.schema import tenant_schema_context
 from tenancy.services import provision_tenant
 
+from datetime import datetime, timedelta, timezone as dt_timezone
+from catalog.booking import SlotUnavailableError, create_booking
+
 
 class TenantModelsAndBlueprintTests(TransactionTestCase):
     def setUp(self):
@@ -154,3 +157,90 @@ class TenantModelsAndBlueprintTests(TransactionTestCase):
             self.assertEqual(Contact.objects.count(), 0)
             self.assertEqual(Offering.objects.count(), 0)
             self.assertEqual(Interaction.objects.count(), 0)
+
+
+    def test_booking_gist_exclusion_constraint_blocks_overlap_only_on_same_resource(self):
+        tenant = self._provision("p2-gist", "Gist Co", blueprint="services_de_v1")
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT c.conname
+                FROM pg_constraint c
+                JOIN pg_class t ON t.oid = c.conrelid
+                JOIN pg_namespace n ON n.oid = t.relnamespace
+                WHERE n.nspname = %s
+                  AND t.relname = 'catalog_interaction'
+                  AND c.conname = 'excl_interaction_booking_slot_overlap'
+                """,
+                [tenant.schema_name],
+            )
+            self.assertIsNotNone(cursor.fetchone())
+
+        # Fixed future Monday at 09:00 UTC (10:00 Europe/Berlin in winter).
+        now = datetime(2027, 1, 4, 7, 0, tzinfo=dt_timezone.utc)
+        slot_09 = datetime(2027, 1, 4, 9, 0, tzinfo=dt_timezone.utc)
+        slot_09_30 = datetime(2027, 1, 4, 9, 30, tzinfo=dt_timezone.utc)
+        slot_10 = datetime(2027, 1, 4, 10, 0, tzinfo=dt_timezone.utc)
+
+        with tenant_schema_context(tenant.schema_name):
+            c1 = Contact.objects.create(full_name="User 1")
+            c2 = Contact.objects.create(full_name="User 2")
+            cleaning_a = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت استاندارد",
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={"resource_key": "team_a", "duration_min": 60},
+            )
+            cleaning_b = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت تیم دوم",
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={"resource_key": "team_b", "duration_min": 60},
+            )
+
+            first = create_booking(
+                contact=c1,
+                offering=cleaning_a,
+                start_dt=slot_09,
+                now=now,
+            )
+
+            # Overlapping slot on the same resource must be rejected by PostgreSQL GIST.
+            with self.assertRaises(SlotUnavailableError):
+                create_booking(
+                    contact=c2,
+                    offering=cleaning_a,
+                    start_dt=slot_09_30,
+                    now=now,
+                )
+
+            # Back-to-back slot [10:00, 11:00) on the same resource must succeed.
+            second = create_booking(
+                contact=c2,
+                offering=cleaning_a,
+                start_dt=slot_10,
+                now=now,
+            )
+            self.assertEqual(second.slot_range.lower, slot_10)
+
+            # Same overlapping slot on a different resource must succeed.
+            other_team = create_booking(
+                contact=c2,
+                offering=cleaning_b,
+                start_dt=slot_09,
+                now=now,
+            )
+            self.assertEqual(other_team.resource_key, "team_b")
+
+            # After cancelling the first booking, the original slot becomes bookable again.
+            first.status = Interaction.Status.CANCELLED
+            first.save(update_fields=["status", "updated_at"])
+
+            rebooked = create_booking(
+                contact=c2,
+                offering=cleaning_a,
+                start_dt=slot_09,
+                now=now,
+            )
+            self.assertEqual(rebooked.status, Interaction.Status.CONFIRMED)

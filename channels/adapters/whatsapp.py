@@ -186,6 +186,72 @@ class WhatsAppAdapter(BaseChannelAdapter):
             "to": response.recipient_id,
         }
 
+        if isinstance(response.template, Mapping) and response.template.get("name"):
+            raw_lang = response.template.get("language_code")
+            if not raw_lang:
+                lang_field = response.template.get("language")
+                if isinstance(lang_field, Mapping):
+                    raw_lang = lang_field.get("code")
+                else:
+                    raw_lang = lang_field
+            language_code = str(raw_lang or "fa").strip()
+
+            template_body: dict[str, Any] = {
+                "name": str(response.template["name"]).strip(),
+                "language": {"code": language_code},
+            }
+            raw_components = response.template.get("components")
+            if isinstance(raw_components, list) and raw_components:
+                template_body["components"] = list(raw_components)
+
+            return {
+                **base,
+                "type": "template",
+                "template": template_body,
+            }
+
+        if isinstance(response.flow, Mapping) and response.flow.get("flow_id"):
+            flow_params: dict[str, Any] = {
+                "flow_message_version": str(response.flow.get("version") or "3"),
+                "flow_token": str(response.flow.get("flow_token") or ""),
+                "flow_id": str(response.flow["flow_id"]),
+                "flow_cta": _truncate(
+                    str(response.flow.get("cta") or "باز کردن فرم"),
+                    MAX_BUTTON_TITLE_LEN,
+                ),
+                "flow_action": str(response.flow.get("action") or "navigate"),
+            }
+            if response.flow.get("mode"):
+                flow_params["mode"] = str(response.flow["mode"])
+            if isinstance(response.flow.get("action_payload"), Mapping):
+                flow_params["flow_action_payload"] = dict(
+                    response.flow["action_payload"]
+                )
+
+            interactive_body: dict[str, Any] = {
+                "type": "flow",
+                "body": {"text": response.text},
+                "action": {
+                    "name": "flow",
+                    "parameters": flow_params,
+                },
+            }
+            if response.flow.get("header"):
+                interactive_body["header"] = {
+                    "type": "text",
+                    "text": str(response.flow["header"]),
+                }
+            if response.flow.get("footer"):
+                interactive_body["footer"] = {
+                    "text": str(response.flow["footer"]),
+                }
+
+            return {
+                **base,
+                "type": "interactive",
+                "interactive": interactive_body,
+            }
+
         actions = response.actions
         if not actions:
             return {

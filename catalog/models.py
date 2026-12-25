@@ -159,6 +159,7 @@ class Interaction(models.Model):
         choices=Status.choices,
         default=Status.ACTIVE,
     )
+    resource_key = models.CharField(max_length=64, default="default")
     slot_range = DateTimeRangeField(null=True, blank=True)
     payload = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -182,6 +183,10 @@ class Interaction(models.Model):
             models.Index(
                 fields=["offering", "kind"],
                 name="idx_interaction_offering_kind",
+            ),
+            models.Index(
+                fields=["resource_key", "kind", "status"],
+                name="idx_interaction_resource_kind",
             ),
         ]
 

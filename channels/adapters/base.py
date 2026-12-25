@@ -56,11 +56,12 @@ class ActionItem:
 @dataclass(frozen=True)
 class CanonicalResponse:
     recipient_id: str
-    text: str
+    text: str = ""
     actions: list[ActionItem] = field(default_factory=list)
     list_button_label: str = "انتخاب"
     media: list[dict[str, Any]] = field(default_factory=list)
     flow: dict[str, Any] | None = None
+    template: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +71,7 @@ class CanonicalResponse:
             "list_button_label": self.list_button_label,
             "media": list(self.media),
             "flow": self.flow,
+            "template": self.template,
         }
 
     @classmethod
@@ -77,11 +79,12 @@ class CanonicalResponse:
         raw_actions = data.get("actions") or []
         return cls(
             recipient_id=str(data["recipient_id"]),
-            text=str(data["text"]),
+            text=str(data.get("text") or ""),
             actions=[ActionItem.from_dict(item) for item in raw_actions],
             list_button_label=str(data.get("list_button_label", "انتخاب")),
             media=list(data.get("media") or []),
             flow=data.get("flow"),
+            template=data.get("template"),
         )
 
 

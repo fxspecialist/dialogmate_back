@@ -82,7 +82,12 @@ python manage.py seed_demo_offerings --schema tenant_demo
 تست دستی شبیه‌سازی مکالمه واقعی در صف
 python manage.py run_queue_worker --direction in --once
 
+python manage.py makemigrations catalog
+python manage.py migrate_tenants
 
+python manage.py apply_blueprint --schema tenant_demo --blueprint services_de_v1
+
+python manage.py test tenancy channels catalog bot_engine
 
 
 python manage.py tenant_command createsuperuser --schema=dmo

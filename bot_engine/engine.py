@@ -1,11 +1,18 @@
 # File: bot_engine/engine.py
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from typing import Any
 
 from django.utils import timezone
 
 from bot_engine.lexicon import LexiconResolver
+from bot_engine.flows import (
+    build_filter_flow_response,
+    extract_catalog_node_from_flow_token,
+    parse_filter_flow_submission,
+)
 from bot_engine.menu_compiler import (
+    compile_booking_days_response,
+    compile_booking_slots_response,
     compile_catalog_response,
     compile_enum_filter_options_response,
     compile_favorites_response,
@@ -16,6 +23,14 @@ from bot_engine.menu_compiler import (
     get_visible_filters,
     has_capability,
     is_node_visible,
+)
+from catalog.booking import (
+    SlotUnavailableError,
+    create_booking,
+    format_booking_slot_local,
+    get_available_days,
+    get_available_slots_for_day,
+    resolve_schedule_config,
 )
 from bot_engine.models import ChatSession, Contact
 from bot_engine.normalizers import (
@@ -99,6 +114,13 @@ def _push_stack(context: dict[str, Any], token: str) -> None:
 def _unwind_filter_stack(context: dict[str, Any]) -> None:
     stack = list(context.get("nav_stack") or ["root"])
     while len(stack) > 1 and str(stack[-1]).startswith("flt:"):
+        stack.pop()
+    context["nav_stack"] = stack
+
+
+def _unwind_booking_stack(context: dict[str, Any]) -> None:
+    stack = list(context.get("nav_stack") or ["root"])
+    while len(stack) > 1 and str(stack[-1]).startswith("bk:"):
         stack.pop()
     context["nav_stack"] = stack
 
@@ -301,6 +323,89 @@ def _render_offering_detail(
     )
 
 
+def _render_booking_days(
+    *,
+    recipient_id: str,
+    offering_id: int,
+    session: ChatSession,
+    tenant_config: dict[str, Any],
+    push: bool = True,
+) -> CanonicalResponse:
+    offering = Offering.objects.filter(
+        pk=offering_id,
+        status=Offering.Status.ACTIVE,
+    ).first()
+    if offering is None:
+        lexicon = LexiconResolver(tenant_config=tenant_config)
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=lexicon.get("offering_not_found"),
+            actions=[ActionItem(id="nav:back", title=lexicon.get("back_btn"))],
+        )
+
+    if push:
+        _push_stack(session.context, f"bk:days:{offering.id}")
+
+    catalog_node = _resolve_catalog_node(
+        session.context,
+        fallback_category_slug=offering.category_slug,
+    )
+    days = get_available_days(offering, catalog_node=catalog_node)
+    return compile_booking_days_response(
+        recipient_id=recipient_id,
+        offering=offering,
+        days=days,
+        catalog_node=catalog_node,
+        tenant_config=tenant_config,
+    )
+
+
+def _render_booking_slots(
+    *,
+    recipient_id: str,
+    offering_id: int,
+    date_iso: str,
+    session: ChatSession,
+    tenant_config: dict[str, Any],
+    push: bool = True,
+    notice: str = "",
+) -> CanonicalResponse:
+    try:
+        target_date = date.fromisoformat(date_iso)
+    except ValueError:
+        return _render_root(recipient_id, session, tenant_config)
+
+    offering = Offering.objects.filter(
+        pk=offering_id,
+        status=Offering.Status.ACTIVE,
+    ).first()
+    if offering is None:
+        lexicon = LexiconResolver(tenant_config=tenant_config)
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=lexicon.get("offering_not_found"),
+            actions=[ActionItem(id="nav:back", title=lexicon.get("back_btn"))],
+        )
+
+    if push:
+        _push_stack(session.context, f"bk:day:{offering.id}:{date_iso}")
+
+    catalog_node = _resolve_catalog_node(
+        session.context,
+        fallback_category_slug=offering.category_slug,
+    )
+    slots = get_available_slots_for_day(offering, target_date, catalog_node=catalog_node)
+    return compile_booking_slots_response(
+        recipient_id=recipient_id,
+        offering=offering,
+        date_iso=date_iso,
+        slots=slots,
+        catalog_node=catalog_node,
+        tenant_config=tenant_config,
+        notice=notice,
+    )
+
+
 def _render_stack_token(
     *,
     recipient_id: str,
@@ -316,6 +421,36 @@ def _render_stack_token(
         return _render_offering_detail(
             recipient_id=recipient_id,
             offering_id=offering_id,
+            session=session,
+            tenant_config=tenant_config,
+            push=False,
+        )
+
+    if token.startswith("bk:days:"):
+        try:
+            offering_id = int(token.split(":", 2)[2])
+        except ValueError:
+            return _render_root(recipient_id, session, tenant_config)
+        return _render_booking_days(
+            recipient_id=recipient_id,
+            offering_id=offering_id,
+            session=session,
+            tenant_config=tenant_config,
+            push=False,
+        )
+
+    if token.startswith("bk:day:"):
+        parts = token.split(":", 3)
+        if len(parts) < 4:
+            return _render_root(recipient_id, session, tenant_config)
+        try:
+            offering_id = int(parts[2])
+        except ValueError:
+            return _render_root(recipient_id, session, tenant_config)
+        return _render_booking_slots(
+            recipient_id=recipient_id,
+            offering_id=offering_id,
+            date_iso=parts[3],
             session=session,
             tenant_config=tenant_config,
             push=False,
@@ -567,6 +702,113 @@ def _handle_action(
             ],
         )
 
+    if action_id.startswith("cta:book:"):
+        if not has_capability(tenant_config, "appointment_booking"):
+            return _render_root(recipient_id, session, tenant_config)
+        try:
+            offering_id = int(action_id.split(":", 2)[2])
+        except ValueError:
+            return _render_root(recipient_id, session, tenant_config)
+        return _render_booking_days(
+            recipient_id=recipient_id,
+            offering_id=offering_id,
+            session=session,
+            tenant_config=tenant_config,
+            push=True,
+        )
+
+    if action_id.startswith("bk:day:"):
+        if not has_capability(tenant_config, "appointment_booking"):
+            return _render_root(recipient_id, session, tenant_config)
+        parts = action_id.split(":", 3)
+        if len(parts) < 4:
+            return _render_root(recipient_id, session, tenant_config)
+        try:
+            offering_id = int(parts[2])
+        except ValueError:
+            return _render_root(recipient_id, session, tenant_config)
+        return _render_booking_slots(
+            recipient_id=recipient_id,
+            offering_id=offering_id,
+            date_iso=parts[3],
+            session=session,
+            tenant_config=tenant_config,
+            push=True,
+        )
+
+    if action_id.startswith("bk:slot:"):
+        if not has_capability(tenant_config, "appointment_booking"):
+            return _render_root(recipient_id, session, tenant_config)
+        parts = action_id.split(":", 3)
+        if len(parts) < 4:
+            return _render_root(recipient_id, session, tenant_config)
+        try:
+            offering_id = int(parts[2])
+            slot_epoch = int(parts[3])
+        except ValueError:
+            return _render_root(recipient_id, session, tenant_config)
+
+        offering = Offering.objects.filter(
+            pk=offering_id,
+            status=Offering.Status.ACTIVE,
+        ).first()
+        if offering is None:
+            lexicon = LexiconResolver(tenant_config=tenant_config)
+            return CanonicalResponse(
+                recipient_id=recipient_id,
+                text=lexicon.get("offering_not_found"),
+                actions=[ActionItem(id="nav:back", title=lexicon.get("back_btn"))],
+            )
+
+        catalog_node = _resolve_catalog_node(
+            context,
+            fallback_category_slug=offering.category_slug,
+        )
+        lexicon = LexiconResolver.for_node(tenant_config, catalog_node)
+        cfg = resolve_schedule_config(offering, catalog_node)
+        start_utc = datetime.fromtimestamp(slot_epoch, tz=dt_timezone.utc)
+
+        try:
+            booking = create_booking(
+                contact=session.contact,
+                offering=offering,
+                start_dt=start_utc,
+                catalog_node=catalog_node,
+                active_filters=context.get("active_filters"),
+            )
+        except SlotUnavailableError:
+            local_date_iso = start_utc.astimezone(
+                timezone.get_default_timezone()
+            ).date().isoformat()
+            return _render_booking_slots(
+                recipient_id=recipient_id,
+                offering_id=offering.id,
+                date_iso=local_date_iso,
+                session=session,
+                tenant_config=tenant_config,
+                push=False,
+                notice=lexicon.get("slot_taken_msg"),
+            )
+
+        _unwind_booking_stack(context)
+        formatted_time = format_booking_slot_local(
+            booking.slot_range.lower,
+            booking.slot_range.upper,
+            tz_name=cfg.tz_name,
+        )
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=(
+                f"{lexicon.get('booking_confirmed')}\n"
+                f"*{offering.title}*\n"
+                f"{formatted_time}"
+            ),
+            actions=[
+                ActionItem(id="nav:back", title=lexicon.get("back_btn")),
+                ActionItem(id="m:root", title=lexicon.get("main_menu_btn")),
+            ],
+        )
+
     if action_id == "flt:menu":
         catalog_node = _resolve_catalog_node(context)
         if catalog_node is None:
@@ -581,6 +823,16 @@ def _handle_action(
                 tenant_config=tenant_config,
                 push=False,
             )
+
+        if session.channel == "whatsapp":
+            flow_response = build_filter_flow_response(
+                recipient_id=recipient_id,
+                node=catalog_node,
+                active_filters=context.get("active_filters"),
+                tenant_config=tenant_config,
+            )
+            if flow_response is not None:
+                return flow_response
 
         _push_stack(context, "flt:menu")
         return compile_filter_menu_response(
@@ -744,6 +996,73 @@ def _handle_awaiting_input(
     )
 
 
+def _handle_flow_submission(
+    *,
+    recipient_id: str,
+    form_data: dict[str, Any],
+    session: ChatSession,
+    tenant_config: dict[str, Any],
+) -> CanonicalResponse:
+    context = session.context
+    context["awaiting_input"] = None
+
+    token_node_code = extract_catalog_node_from_flow_token(form_data)
+    catalog_node: MenuNode | None = None
+    if token_node_code:
+        candidate = (
+            MenuNode.objects.select_related("parent")
+            .filter(
+                code=token_node_code,
+                node_type=MenuNode.NodeType.CATALOG,
+                is_active=True,
+            )
+            .first()
+        )
+        if candidate is not None and is_node_visible(candidate, tenant_config):
+            catalog_node = candidate
+
+    if catalog_node is None:
+        catalog_node = _resolve_catalog_node(context)
+    if catalog_node is None:
+        return _render_root(recipient_id, session, tenant_config)
+
+    switching_catalog = context.get("catalog_node") != catalog_node.code
+    base_filters = {} if switching_catalog else (context.get("active_filters") or {})
+
+    parsed_filters, invalid_labels = parse_filter_flow_submission(
+        catalog_node,
+        form_data,
+        existing_filters=base_filters,
+    )
+    if invalid_labels:
+        lexicon = LexiconResolver.for_node(tenant_config, catalog_node)
+        fields_text = "، ".join(invalid_labels)
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=f"مقدار عددی نامعتبر برای: {fields_text}\n{lexicon.get('invalid_number')}",
+            actions=[
+                ActionItem(id="flt:menu", title=lexicon.get("filters_btn")),
+                ActionItem(id="nav:back", title=lexicon.get("back_btn")),
+            ],
+        )
+
+    context["catalog_node"] = catalog_node.code
+    context["active_filters"] = parsed_filters
+    context["cursor"] = None
+    context["page_number"] = 1
+    _unwind_filter_stack(context)
+    if switching_catalog:
+        _push_stack(context, catalog_node.code)
+
+    return _render_menu_node(
+        recipient_id=recipient_id,
+        node=catalog_node,
+        session=session,
+        tenant_config=tenant_config,
+        push=False,
+    )
+
+
 def handle_inbound_event(
     event: CanonicalEvent,
     account: ChannelAccount,
@@ -775,6 +1094,13 @@ def handle_inbound_event(
         response = _handle_action(
             recipient_id=recipient_id,
             action_id=event.action_id,
+            session=session,
+            tenant_config=tenant_config,
+        )
+    elif event.event_type == "flow":
+        response = _handle_flow_submission(
+            recipient_id=recipient_id,
+            form_data=event.form_data or {},
             session=session,
             tenant_config=tenant_config,
         )

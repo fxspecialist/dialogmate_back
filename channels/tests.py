@@ -1,14 +1,29 @@
 # File: channels/tests.py
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 import hashlib
 import hmac
 import json
 
 from cryptography.fernet import Fernet
 from django.core.exceptions import ImproperlyConfigured
-from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.core.management import call_command
+from django.db import connection
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+
+from bot_engine.models import ChatSession, Contact
+from catalog.booking import create_booking
+from catalog.models import Interaction, Offering
+from channels.notifications import (
+    CustomerServiceWindowExpiredError,
+    build_template_spec,
+    dispatch_booking_reminders_for_tenant,
+    enqueue_proactive_message,
+    is_within_24h_window,
+)
+from tenancy.services import provision_tenant
+
 
 from channels.adapters.base import ActionItem, BaseChannelAdapter, CanonicalResponse
 from channels.adapters.whatsapp import WhatsAppAdapter
@@ -22,7 +37,7 @@ from channels.worker import (
     run_once,
 )
 from tenancy.models import Tenant
-from tenancy.schema import get_current_schema
+from tenancy.schema import get_current_schema, tenant_schema_context
 from tenancy.services import create_postgres_schema
 
 TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
@@ -200,6 +215,92 @@ class WhatsAppAdapterTests(SimpleTestCase):
         list_payload = self.adapter.build_api_payload(list_resp)
         self.assertEqual(list_payload["interactive"]["type"], "list")
         self.assertEqual(len(list_payload["interactive"]["action"]["sections"]), 2)
+
+    def test_parse_nfm_reply_and_build_flow_payload(self):
+        nfm_payload = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "metadata": {"phone_number_id": "100200300"},
+                                "messages": [
+                                    {
+                                        "from": "4917612345678",
+                                        "id": "wamid.FLOW_1",
+                                        "type": "interactive",
+                                        "interactive": {
+                                            "type": "nfm_reply",
+                                            "nfm_reply": {
+                                                "name": "flow",
+                                                "response_json": json.dumps(
+                                                    {
+                                                        "flow_token": "flt:invest_apt_search",
+                                                        "city": "Düsseldorf",
+                                                        "max_price": "350000",
+                                                        "min_rooms": "3",
+                                                    }
+                                                ),
+                                            },
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        parsed = self.adapter.parse_webhook_payload(nfm_payload)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][1].event_type, "flow")
+        self.assertEqual(parsed[0][1].form_data["city"], "Düsseldorf")
+
+        flow_resp = CanonicalResponse(
+            recipient_id="4917612345678",
+            text="فیلترهای جستجو را انتخاب کنید:",
+            flow={
+                "version": "3",
+                "flow_id": "1234567890",
+                "flow_token": "flt:invest_apt_search",
+                "cta": "تنظیم فیلترها",
+                "mode": "draft",
+                "action": "navigate",
+                "action_payload": {
+                    "screen": "FILTER_SCREEN",
+                    "data": {"show_city": True},
+                },
+            },
+        )
+        api_payload = self.adapter.build_api_payload(flow_resp)
+        self.assertEqual(api_payload["type"], "interactive")
+        self.assertEqual(api_payload["interactive"]["type"], "flow")
+        params = api_payload["interactive"]["action"]["parameters"]
+        self.assertEqual(params["flow_message_version"], "3")
+        self.assertEqual(params["flow_id"], "1234567890")
+        self.assertEqual(params["flow_token"], "flt:invest_apt_search")
+        self.assertEqual(params["mode"], "draft")
+        self.assertEqual(params["flow_action_payload"]["screen"], "FILTER_SCREEN")
+
+    def test_build_template_payload(self):
+        template_spec = build_template_spec(
+            "booking_reminder_v1",
+            language_code="fa",
+            body_params=["نظافت کامل", "2027-01-04 (دوشنبه) | 12:00 - 13:00"],
+        )
+        resp = CanonicalResponse(
+            recipient_id="4917612345678",
+            template=template_spec,
+        )
+        payload = self.adapter.build_api_payload(resp)
+        self.assertEqual(payload["type"], "template")
+        self.assertEqual(payload["template"]["name"], "booking_reminder_v1")
+        self.assertEqual(payload["template"]["language"], {"code": "fa"})
+        self.assertEqual(len(payload["template"]["components"]), 1)
+        self.assertEqual(
+            payload["template"]["components"][0]["parameters"][0]["text"],
+            "نظافت کامل",
+        )
 
 
 @override_settings(
@@ -447,3 +548,244 @@ class QueueWorkerTests(TestCase):
         stale_job.refresh_from_db()
         self.assertEqual(stale_job.status, MessageQueue.Status.PENDING)
         self.assertIsNone(stale_job.locked_at)
+
+
+@override_settings(CHANNEL_ENCRYPTION_KEY=TEST_FERNET_KEY)
+class ProactiveNotificationsAndRemindersTests(TransactionTestCase):
+    def setUp(self):
+        self._schemas_to_drop: list[str] = []
+        self.tenant = self._provision_services_tenant("p2-notif")
+        self.account = ChannelAccount(
+            tenant=self.tenant,
+            channel=ChannelAccount.ChannelType.WHATSAPP,
+            external_account_id="777888999",
+            display_name="Notif WA",
+        )
+        self.account.set_credentials({"access_token": "tok_notif"})
+        self.account.save()
+
+    def tearDown(self):
+        with connection.cursor() as cursor:
+            for schema_name in self._schemas_to_drop:
+                quoted = connection.ops.quote_name(schema_name)
+                cursor.execute(f"DROP SCHEMA IF EXISTS {quoted} CASCADE")
+        super().tearDown()
+
+    def _provision_services_tenant(self, slug: str):
+        schema_name = f"tenant_{slug.replace('-', '_')}"
+        self._schemas_to_drop.append(schema_name)
+        tenant, _ = provision_tenant(
+            slug=slug,
+            name="Notif Co",
+            schema_name=schema_name,
+            blueprint="services_de_v1",
+            verbosity=0,
+        )
+        config = dict(tenant.config)
+        config["notifications"] = {
+            "booking_reminder_template": {
+                "name": "booking_reminder_v1",
+                "language_code": "fa",
+            }
+        }
+        tenant.config = config
+        tenant.save(update_fields=["config", "updated_at"])
+        return tenant
+
+    def test_24h_window_guard_blocks_freeform_and_allows_template(self):
+        now = datetime(2027, 1, 4, 12, 0, tzinfo=dt_timezone.utc)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            contact = Contact.objects.create(full_name="Customer")
+            recent_session = ChatSession.objects.create(
+                contact=contact,
+                channel=ChannelAccount.ChannelType.WHATSAPP,
+                external_user_id="49176100001",
+                last_inbound_at=now - timedelta(hours=2),
+            )
+            expired_session = ChatSession.objects.create(
+                contact=contact,
+                channel=ChannelAccount.ChannelType.WHATSAPP,
+                external_user_id="49176100002",
+                last_inbound_at=now - timedelta(hours=26),
+            )
+
+            self.assertTrue(is_within_24h_window(recent_session, now=now))
+            self.assertFalse(is_within_24h_window(expired_session, now=now))
+
+            ok_job = enqueue_proactive_message(
+                account=self.account,
+                session=recent_session,
+                text="پیام آزاد داخل پنجره ۲۴ ساعته",
+                now=now,
+            )
+            self.assertEqual(ok_job.direction, MessageQueue.Direction.OUTBOUND)
+
+            with self.assertRaises(CustomerServiceWindowExpiredError):
+                enqueue_proactive_message(
+                    account=self.account,
+                    session=expired_session,
+                    text="پیام آزاد خارج از پنجره ۲۴ ساعته",
+                    now=now,
+                )
+
+            tpl_job = enqueue_proactive_message(
+                account=self.account,
+                session=expired_session,
+                template=build_template_spec(
+                    "new_property_alert",
+                    language_code="fa",
+                    body_params=["آپارتمان ۲ خوابه بیلک"],
+                ),
+                now=now,
+            )
+
+        reconstructed = CanonicalResponse.from_dict(tpl_job.payload)
+        wa_payload = WhatsAppAdapter().build_api_payload(reconstructed)
+        self.assertEqual(wa_payload["type"], "template")
+        self.assertEqual(wa_payload["template"]["name"], "new_property_alert")
+
+    def test_send_booking_reminders_is_idempotent_and_respects_24h_window(self):
+        # Monday 2027-01-04 07:00 UTC (08:00 Europe/Berlin).
+        now = datetime(2027, 1, 4, 7, 0, tzinfo=dt_timezone.utc)
+        upcoming_slot_1 = datetime(2027, 1, 4, 10, 0, tzinfo=dt_timezone.utc)
+        upcoming_slot_2 = datetime(2027, 1, 4, 11, 0, tzinfo=dt_timezone.utc)
+        cancelled_slot = datetime(2027, 1, 4, 12, 0, tzinfo=dt_timezone.utc)
+        far_slot = datetime(2027, 1, 7, 10, 0, tzinfo=dt_timezone.utc)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            offering = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت استاندارد",
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={"resource_key": "rem_team", "duration_min": 60},
+            )
+
+            c_expired = Contact.objects.create(full_name="Expired User")
+            ChatSession.objects.create(
+                contact=c_expired,
+                channel=ChannelAccount.ChannelType.WHATSAPP,
+                external_user_id="49176200001",
+                last_inbound_at=now - timedelta(hours=30),
+            )
+            b_expired = create_booking(
+                contact=c_expired,
+                offering=offering,
+                start_dt=upcoming_slot_1,
+                now=now,
+            )
+
+            c_recent = Contact.objects.create(full_name="Recent User")
+            ChatSession.objects.create(
+                contact=c_recent,
+                channel=ChannelAccount.ChannelType.WHATSAPP,
+                external_user_id="49176200002",
+                last_inbound_at=now - timedelta(hours=1),
+            )
+            b_recent = create_booking(
+                contact=c_recent,
+                offering=offering,
+                start_dt=upcoming_slot_2,
+                now=now,
+            )
+
+            b_cancelled = create_booking(
+                contact=c_recent,
+                offering=offering,
+                start_dt=cancelled_slot,
+                now=now,
+            )
+            b_cancelled.status = Interaction.Status.CANCELLED
+            b_cancelled.save(update_fields=["status", "updated_at"])
+
+            create_booking(
+                contact=c_recent,
+                offering=offering,
+                start_dt=far_slot,
+                now=now,
+            )
+
+        first_run = dispatch_booking_reminders_for_tenant(
+            self.tenant,
+            lookahead_hours=24,
+            now=now,
+        )
+        self.assertEqual(first_run, {"checked": 2, "enqueued": 2, "skipped": 0})
+
+        queued = list(
+            MessageQueue.objects.filter(
+                direction=MessageQueue.Direction.OUTBOUND
+            ).order_by("id")
+        )
+        self.assertEqual(len(queued), 2)
+
+        payload_by_recipient = {
+            job.payload["recipient_id"]: job.payload for job in queued
+        }
+        self.assertIsNotNone(payload_by_recipient["49176200001"]["template"])
+        self.assertEqual(
+            payload_by_recipient["49176200001"]["template"]["name"],
+            "booking_reminder_v1",
+        )
+        self.assertIsNone(payload_by_recipient["49176200002"]["template"])
+        self.assertIn("یادآوری نوبت", payload_by_recipient["49176200002"]["text"])
+
+        with tenant_schema_context(self.tenant.schema_name):
+            b_expired.refresh_from_db()
+            b_recent.refresh_from_db()
+            self.assertEqual(b_expired.payload["reminder_mode"], "template")
+            self.assertEqual(b_recent.payload["reminder_mode"], "text")
+
+        # Second execution must be idempotent and enqueue nothing.
+        second_run = dispatch_booking_reminders_for_tenant(
+            self.tenant,
+            lookahead_hours=24,
+            now=now,
+        )
+        self.assertEqual(second_run, {"checked": 0, "enqueued": 0, "skipped": 0})
+        self.assertEqual(MessageQueue.objects.count(), 2)
+
+        # CLI management command runs cleanly against the target schema.
+        call_command("send_booking_reminders", schema=self.tenant.schema_name)
+
+    def test_expired_window_without_template_skips_without_marking_sent(self):
+        config = dict(self.tenant.config)
+        config.pop("notifications", None)
+        self.tenant.config = config
+        self.tenant.save(update_fields=["config", "updated_at"])
+
+        now = datetime(2027, 1, 4, 7, 0, tzinfo=dt_timezone.utc)
+        slot = datetime(2027, 1, 4, 10, 0, tzinfo=dt_timezone.utc)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            offering = Offering.objects.create(
+                category_slug="svc_cleaning",
+                title="نظافت فوری",
+                fulfillment_mode=Offering.FulfillmentMode.BOOKING,
+                attributes={"resource_key": "skip_team", "duration_min": 60},
+            )
+            contact = Contact.objects.create(full_name="No Template User")
+            ChatSession.objects.create(
+                contact=contact,
+                channel=ChannelAccount.ChannelType.WHATSAPP,
+                external_user_id="49176300001",
+                last_inbound_at=now - timedelta(hours=36),
+            )
+            booking = create_booking(
+                contact=contact,
+                offering=offering,
+                start_dt=slot,
+                now=now,
+            )
+
+        summary = dispatch_booking_reminders_for_tenant(
+            self.tenant,
+            lookahead_hours=24,
+            now=now,
+        )
+        self.assertEqual(summary, {"checked": 1, "enqueued": 0, "skipped": 1})
+        self.assertEqual(MessageQueue.objects.count(), 0)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            booking.refresh_from_db()
+            self.assertNotIn("reminder_sent_at", booking.payload)

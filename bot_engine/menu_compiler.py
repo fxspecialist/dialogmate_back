@@ -15,6 +15,8 @@ from catalog.query import (
     get_distinct_filter_options,
 )
 from channels.adapters.base import ActionItem, CanonicalResponse
+from catalog.booking import AvailableDay, TimeSlot
+
 
 MAX_CATALOG_ROWS = 5
 MAX_LIST_OPTIONS = 9
@@ -275,6 +277,18 @@ def compile_offering_detail_response(
             )
         )
 
+    allow_booking = (
+        offering.fulfillment_mode == Offering.FulfillmentMode.BOOKING
+        or bool((offering.attributes or {}).get("allow_booking"))
+    )
+    if allow_booking and has_capability(tenant_config, "appointment_booking"):
+        actions.append(
+            ActionItem(
+                id=f"cta:book:{offering.id}",
+                title=lexicon.get("book_cta_btn"),
+            )
+        )
+
     actions.append(ActionItem(id="nav:back", title=lexicon.get("back_btn")))
 
     media = list(offering.media) if isinstance(offering.media, list) else []
@@ -393,4 +407,81 @@ def compile_enum_filter_options_response(
         text=f"لطفاً گزینه مورد نظر برای «{label}» را انتخاب کنید:",
         actions=actions,
         list_button_label=label,
+    )
+
+
+def compile_booking_days_response(
+    *,
+    recipient_id: str,
+    offering: Offering,
+    days: list[AvailableDay],
+    catalog_node: MenuNode | None,
+    tenant_config: dict[str, Any] | None,
+) -> CanonicalResponse:
+    lexicon = LexiconResolver.for_node(tenant_config, catalog_node)
+    if not days:
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=f"*{offering.title}*\n{lexicon.get('no_available_slots')}",
+            actions=[ActionItem(id="nav:back", title=lexicon.get("back_btn"))],
+        )
+
+    actions: list[ActionItem] = [
+        ActionItem(
+            id=f"bk:day:{offering.id}:{day.date_iso}",
+            title=day.label,
+            description=f"{day.slot_count} ساعت آزاد",
+        )
+        for day in days[:MAX_LIST_OPTIONS]
+    ]
+    actions.append(ActionItem(id="nav:back", title=lexicon.get("back_btn")))
+
+    return CanonicalResponse(
+        recipient_id=recipient_id,
+        text=f"*{offering.title}*\n{lexicon.get('select_day_prompt')}",
+        actions=actions,
+        list_button_label="انتخاب روز",
+    )
+
+
+def compile_booking_slots_response(
+    *,
+    recipient_id: str,
+    offering: Offering,
+    date_iso: str,
+    slots: list[TimeSlot],
+    catalog_node: MenuNode | None,
+    tenant_config: dict[str, Any] | None,
+    notice: str = "",
+) -> CanonicalResponse:
+    lexicon = LexiconResolver.for_node(tenant_config, catalog_node)
+    if not slots:
+        body = f"*{offering.title}* ({date_iso})\n{lexicon.get('no_available_slots')}"
+        if notice:
+            body = f"{notice}\n\n{body}"
+        return CanonicalResponse(
+            recipient_id=recipient_id,
+            text=body,
+            actions=[ActionItem(id="nav:back", title=lexicon.get("back_btn"))],
+        )
+
+    actions: list[ActionItem] = [
+        ActionItem(
+            id=f"bk:slot:{offering.id}:{slot.epoch}",
+            title=slot.label,
+            description=date_iso,
+        )
+        for slot in slots[:MAX_LIST_OPTIONS]
+    ]
+    actions.append(ActionItem(id="nav:back", title=lexicon.get("back_btn")))
+
+    lines = [f"*{offering.title}* ({date_iso})", lexicon.get("select_slot_prompt")]
+    if notice:
+        lines.insert(0, notice)
+
+    return CanonicalResponse(
+        recipient_id=recipient_id,
+        text="\n".join(lines),
+        actions=actions,
+        list_button_label="انتخاب ساعت",
     )

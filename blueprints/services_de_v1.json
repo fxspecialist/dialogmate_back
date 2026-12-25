@@ -1,0 +1,170 @@
+{
+  "blueprint_id": "services_de_v1",
+  "capabilities": [
+    "catalog_search",
+    "appointment_booking",
+    "intake_forms",
+    "favorites"
+  ],
+  "lexicon": {
+    "item_singular": "سرویس",
+    "item_plural": "سرویس‌ها",
+    "more_items_btn": "سرویس‌های بیشتر",
+    "primary_cta_btn": "رزرو نوبت",
+    "book_cta_btn": "رزرو نوبت",
+    "empty_results": "سرویسی با این فیلترها پیدا نشد.",
+    "list_button_label": "مشاهده گزینه‌ها",
+    "search_list_button_label": "سرویس‌ها و فیلترها",
+    "results_section_title": "سرویس‌های موجود",
+    "controls_section_title": "مدیریت جستجو"
+  },
+  "attribute_indexes": [
+    {
+      "key": "duration_min",
+      "cast": "numeric"
+    }
+  ],
+  "menu_nodes": [
+    {
+      "code": "root",
+      "parent_code": null,
+      "title": "منوی اصلی",
+      "body": "خوش آمدید. لطفاً یکی از گزینه‌های زیر را انتخاب کنید:",
+      "node_type": "menu",
+      "category_slug": "",
+      "required_capability": "",
+      "sort_order": 0,
+      "is_active": true,
+      "config": {
+        "list_button_label": "مشاهده منوی اصلی"
+      }
+    },
+    {
+      "code": "services_root",
+      "parent_code": "root",
+      "title": "خدمات و رزرو نوبت",
+      "body": "لطفاً نوع سرویس مورد نظر خود را انتخاب کنید:",
+      "node_type": "menu",
+      "category_slug": "",
+      "required_capability": "appointment_booking",
+      "sort_order": 45,
+      "is_active": true,
+      "config": {
+        "list_description": "رزرو آنلاین نظافت و بازدید ملک",
+        "list_button_label": "مشاهده سرویس‌ها",
+        "lexicon": {
+          "item_singular": "سرویس",
+          "item_plural": "سرویس‌ها",
+          "more_items_btn": "سرویس‌های بیشتر",
+          "primary_cta_btn": "رزرو نوبت",
+          "book_cta_btn": "رزرو نوبت",
+          "empty_results": "سرویسی با این فیلترها پیدا نشد.",
+          "search_list_button_label": "سرویس‌ها و فیلترها",
+          "results_section_title": "سرویس‌های موجود",
+          "controls_section_title": "مدیریت سرویس‌ها"
+        }
+      }
+    },
+    {
+      "code": "services_help",
+      "parent_code": "services_root",
+      "title": "راهنمای رزرو",
+      "body": "پس از انتخاب سرویس، روز و ساعت آزاد مورد نظر خود را انتخاب کنید تا نوبت شما بلافاصله ثبت شود.",
+      "node_type": "help",
+      "category_slug": "",
+      "required_capability": "appointment_booking",
+      "sort_order": 5,
+      "is_active": true,
+      "config": {
+        "search_node_code": "services_cleaning",
+        "list_description": "نحوه انتخاب زمان و ثبت نوبت"
+      }
+    },
+    {
+      "code": "services_cleaning",
+      "parent_code": "services_root",
+      "title": "خدمات نظافت",
+      "body": "سرویس‌های نظافت قابل رزرو:",
+      "node_type": "catalog",
+      "category_slug": "svc_cleaning",
+      "required_capability": "appointment_booking",
+      "sort_order": 10,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "نظافت آپارتمان، تخلیه و واحدهای اقامتی",
+        "card_template": "{duration_min} دقیقه • {city} • {price}",
+        "attribute_labels": {
+          "duration_min": "مدت زمان (دقیقه)",
+          "service_mode": "نوع ارائه"
+        },
+        "booking": {
+          "resource_key": "cleaning_team_1",
+          "slot_duration_min": 60,
+          "workday_start": "09:00",
+          "workday_end": "17:00",
+          "working_weekdays": [0, 1, 2, 3, 4],
+          "days_ahead": 7,
+          "timezone": "Europe/Berlin",
+          "min_lead_minutes": 60
+        },
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          },
+          {
+            "key": "max_price",
+            "label": "حداکثر تعرفه",
+            "target": "col.base_price",
+            "op": "lte",
+            "input_type": "number",
+            "unit": "EUR"
+          }
+        ]
+      }
+    },
+    {
+      "code": "services_viewing",
+      "parent_code": "services_root",
+      "title": "رزرو بازدید ملک",
+      "body": "سرویس‌های بازدید حضوری و آنلاین ملک:",
+      "node_type": "catalog",
+      "category_slug": "svc_viewing",
+      "required_capability": "appointment_booking",
+      "sort_order": 20,
+      "is_active": true,
+      "config": {
+        "hide_if_empty": true,
+        "list_description": "هماهنگی وقت بازدید ملک با مشاور",
+        "card_template": "{duration_min} دقیقه • {city} • {price}",
+        "attribute_labels": {
+          "duration_min": "مدت بازدید (دقیقه)",
+          "service_mode": "روش بازدید"
+        },
+        "booking": {
+          "resource_key": "viewing_advisor_1",
+          "slot_duration_min": 45,
+          "workday_start": "10:00",
+          "workday_end": "18:00",
+          "working_weekdays": [0, 1, 2, 3, 4, 5],
+          "days_ahead": 7,
+          "timezone": "Europe/Berlin",
+          "min_lead_minutes": 60
+        },
+        "filters": [
+          {
+            "key": "city",
+            "label": "فیلتر شهر",
+            "target": "attr.city",
+            "op": "eq",
+            "input_type": "dynamic_enum"
+          }
+        ]
+      }
+    }
+  ]
+}
