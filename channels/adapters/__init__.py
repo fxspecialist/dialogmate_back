@@ -5,6 +5,8 @@ from channels.adapters.base import (
     CanonicalEvent,
     CanonicalResponse,
 )
+from channels.adapters.instagram import InstagramAdapter
+from channels.adapters.telegram import TelegramAdapter
 from channels.adapters.whatsapp import WhatsAppAdapter
 
 __all__ = [
@@ -12,5 +14,7 @@ __all__ = [
     "BaseChannelAdapter",
     "CanonicalEvent",
     "CanonicalResponse",
+    "InstagramAdapter",
+    "TelegramAdapter",
     "WhatsAppAdapter",
 ]

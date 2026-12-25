@@ -3,7 +3,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone as dt_timezone
 import logging
 from typing import Any
-
+from django.db.models import F
 from django.utils import timezone
 
 from bot_engine.models import ChatSession
@@ -85,6 +85,14 @@ def enqueue_proactive_message(
         raise CustomerServiceWindowExpiredError(
             f"WhatsApp 24h customer service window expired for session {session.id}; "
             "a Meta-approved template is required."
+        )
+
+    if (
+        account.channel == ChannelAccount.ChannelType.INSTAGRAM
+        and not is_within_24h_window(session, now=now)
+    ):
+        raise CustomerServiceWindowExpiredError(
+            f"Instagram 24h customer service window expired for session {session.id}."
         )
 
     response = CanonicalResponse(
@@ -187,7 +195,7 @@ def dispatch_booking_reminders_for_tenant(
                     contact=booking.contact,
                     channel__in=list(accounts_by_channel.keys()),
                 )
-                .order_by("-last_inbound_at", "-id")
+                .order_by(F("last_inbound_at").desc(nulls_last=True), "-id")
                 .first()
             )
             if session is None:
@@ -196,6 +204,18 @@ def dispatch_booking_reminders_for_tenant(
 
             account = accounts_by_channel.get(session.channel)
             if account is None:
+                skipped += 1
+                continue
+
+            if (
+                account.channel == ChannelAccount.ChannelType.INSTAGRAM
+                and not is_within_24h_window(session, now=current_utc)
+            ):
+                logger.warning(
+                    "Skipping Instagram reminder for booking %s in %s: 24h window expired.",
+                    booking.id,
+                    tenant.schema_name,
+                )
                 skipped += 1
                 continue
 

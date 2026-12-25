@@ -89,5 +89,7 @@ python manage.py apply_blueprint --schema tenant_demo --blueprint services_de_v1
 
 python manage.py test tenancy channels catalog bot_engine
 
+python manage.py send_booking_reminders --schema tenant_demo --lookahead-hours 24
+
 
 python manage.py tenant_command createsuperuser --schema=dmo

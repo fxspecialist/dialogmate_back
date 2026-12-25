@@ -21,6 +21,8 @@ from channels.adapters.base import (
     CanonicalEvent,
     CanonicalResponse,
 )
+from channels.adapters.instagram import InstagramAdapter
+from channels.adapters.telegram import TelegramAdapter
 from channels.adapters.whatsapp import WhatsAppAdapter
 from channels.models import ChannelAccount, MessageQueue
 from channels.worker import run_once
@@ -643,3 +645,122 @@ class BotEngineFlowTests(TransactionTestCase):
         self.assertEqual(flow_json["version"], "3.1")
         self.assertEqual(flow_json["screens"][0]["id"], "FILTER_SCREEN")
         self.assertTrue(flow_json["screens"][0]["terminal"])
+
+    def test_session_isolation_for_same_external_user_id_across_three_channels(self):
+        self._seed_seven_invest_offerings()
+        shared_user_id = "shared_user_123"
+        seq = 100
+
+        def send_on(channel: str, *, event_type: str = "text", text=None, action_id=None):
+            nonlocal seq
+            seq += 1
+            event = CanonicalEvent(
+                channel=channel,
+                external_user_id=shared_user_id,
+                message_id=f"wamid.ISO_{channel}_{seq}",
+                event_type=event_type,
+                text=text,
+                action_id=action_id,
+            )
+            with tenant_schema_context(self.tenant.schema_name):
+                return handle_inbound_event(event, self.account)
+
+        for ch in ("whatsapp", "telegram", "instagram"):
+            consent = send_on(ch, event_type="text", text="سلام")
+            self.assertEqual([a.id for a in consent.actions], ["consent:accept"])
+            send_on(ch, event_type="action", action_id="consent:accept")
+
+        # Put each channel in a different node and filter state using the exact same user ID.
+        send_on("whatsapp", event_type="action", action_id="m:invest_apt_search")
+        send_on("whatsapp", event_type="action", action_id="flt:val:city:Düsseldorf")
+
+        send_on("telegram", event_type="action", action_id="m:invest_apt_search")
+        send_on("telegram", event_type="action", action_id="flt:val:city:Köln")
+
+        send_on("instagram", event_type="action", action_id="m:invest_apt")
+
+        with tenant_schema_context(self.tenant.schema_name):
+            sessions = {
+                s.channel: s
+                for s in ChatSession.objects.filter(external_user_id=shared_user_id)
+            }
+            self.assertEqual(set(sessions.keys()), {"whatsapp", "telegram", "instagram"})
+
+            self.assertEqual(sessions["whatsapp"].context["current_node"], "invest_apt_search")
+            self.assertEqual(
+                sessions["whatsapp"].context["active_filters"],
+                {"city": "Düsseldorf"},
+            )
+
+            self.assertEqual(sessions["telegram"].context["current_node"], "invest_apt_search")
+            self.assertEqual(
+                sessions["telegram"].context["active_filters"],
+                {"city": "Köln"},
+            )
+
+            self.assertEqual(sessions["instagram"].context["current_node"], "invest_apt")
+            self.assertEqual(sessions["instagram"].context["active_filters"], {})
+            self.assertEqual(
+                sessions["instagram"].context["nav_stack"],
+                ["root", "invest_apt"],
+            )
+
+    def test_instagram_filter_flow_fallback_and_start_command_resets_conversation(self):
+        self._seed_seven_invest_offerings()
+
+        config = dict(self.tenant.config)
+        config["whatsapp_flows"] = {
+            "catalog_filter": {
+                "flow_id": "9988776655",
+                "screen": "FILTER_SCREEN",
+                "cta": "تنظیم فیلترها",
+            }
+        }
+        self.tenant.config = config
+        self.tenant.save(update_fields=["config", "updated_at"])
+
+        ig_user_id = "ig_fallback_user_1"
+        seq = 200
+
+        def send_ig(*, event_type: str = "text", text=None, action_id=None):
+            nonlocal seq
+            seq += 1
+            event = CanonicalEvent(
+                channel="instagram",
+                external_user_id=ig_user_id,
+                message_id=f"ig_msg_{seq}",
+                event_type=event_type,
+                text=text,
+                action_id=action_id,
+            )
+            with tenant_schema_context(self.tenant.schema_name):
+                return handle_inbound_event(event, self.account)
+
+        send_ig(event_type="text", text="سلام")
+        send_ig(event_type="action", action_id="consent:accept")
+        send_ig(event_type="action", action_id="m:invest_apt_search")
+        send_ig(event_type="action", action_id="flt:val:city:Düsseldorf")
+
+        # Even with whatsapp_flows enabled on the tenant, Instagram must fall back to step-by-step filters.
+        flt_resp = send_ig(event_type="action", action_id="flt:menu")
+        self.assertIsNone(flt_resp.flow)
+        flt_action_ids = [a.id for a in flt_resp.actions]
+        self.assertIn("flt:set:city", flt_action_ids)
+        self.assertIn("flt:set:max_price", flt_action_ids)
+        self.assertIn("flt:clear", flt_action_ids)
+
+        # Sending /start mid-conversation must reset state and return to the root menu.
+        reset_resp = send_ig(event_type="text", text="/start")
+        reset_action_ids = [a.id for a in reset_resp.actions]
+        self.assertIn("m:invest_apt", reset_action_ids)
+        self.assertNotIn("nav:back", reset_action_ids)
+
+        with tenant_schema_context(self.tenant.schema_name):
+            session = ChatSession.objects.get(
+                channel="instagram",
+                external_user_id=ig_user_id,
+            )
+            self.assertEqual(session.context["current_node"], "root")
+            self.assertEqual(session.context["nav_stack"], ["root"])
+            self.assertEqual(session.context["active_filters"], {})
+            self.assertIsNone(session.context["awaiting_input"])

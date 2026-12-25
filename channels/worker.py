@@ -11,6 +11,8 @@ from channels.adapters.base import (
     CanonicalEvent,
     CanonicalResponse,
 )
+from channels.adapters.instagram import InstagramAdapter
+from channels.adapters.telegram import TelegramAdapter
 from channels.adapters.whatsapp import WhatsAppAdapter
 from channels.models import ChannelAccount, MessageQueue
 from tenancy.schema import tenant_schema_context
@@ -24,6 +26,10 @@ AdapterResolver = Callable[[str], BaseChannelAdapter]
 def default_adapter_resolver(channel: str) -> BaseChannelAdapter:
     if channel == ChannelAccount.ChannelType.WHATSAPP:
         return WhatsAppAdapter()
+    if channel == ChannelAccount.ChannelType.TELEGRAM:
+        return TelegramAdapter()
+    if channel == ChannelAccount.ChannelType.INSTAGRAM:
+        return InstagramAdapter()
     raise ValueError(f"Unsupported channel adapter: {channel}")
 
 
@@ -109,13 +115,22 @@ def process_inbound_job(
         with tenant_schema_context(job.tenant_schema):
             response = resolved_handler(event, job.channel_account)
             if response is not None:
+                outbound_payload = response.to_dict()
+                tg_cb_id = (
+                    job.payload.get("tg_callback_query_id")
+                    if isinstance(job.payload, dict)
+                    else None
+                )
+                if tg_cb_id:
+                    outbound_payload["tg_callback_query_id"] = tg_cb_id
+
                 # Commit outbound response in the same transaction as tenant state updates.
                 MessageQueue.objects.create(
                     direction=MessageQueue.Direction.OUTBOUND,
                     status=MessageQueue.Status.PENDING,
                     tenant_schema=job.tenant_schema,
                     channel_account=job.channel_account,
-                    payload=response.to_dict(),
+                    payload=outbound_payload,
                 )
 
             job.status = MessageQueue.Status.DONE
@@ -148,6 +163,21 @@ def process_outbound_job(
         adapter = resolver(job.channel_account.channel)
         # Perform outbound HTTP delivery outside any database lock or open transaction.
         adapter.send_response(job.channel_account, response)
+
+        tg_cb_id = (
+            job.payload.get("tg_callback_query_id")
+            if isinstance(job.payload, dict)
+            else None
+        )
+        if tg_cb_id and hasattr(adapter, "answer_callback_query"):
+            try:
+                adapter.answer_callback_query(job.channel_account, str(tg_cb_id))
+            except Exception as cb_exc:
+                logger.warning(
+                    "Failed to answer Telegram callback query %s: %s",
+                    tg_cb_id,
+                    cb_exc,
+                )
 
         job.status = MessageQueue.Status.DONE
         job.locked_at = None
